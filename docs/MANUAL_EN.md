@@ -219,12 +219,14 @@ Call chain impact analysis. Use before modifying code.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `symbol_name` | string | Yes | Exact symbol name (not natural language search) |
+| `symbol_name` | string | Yes | Exact symbol name (case-sensitive, not natural language search); when several definitions share a name, use `file_path:symbol_name`, e.g. `internal/tools/a.go:handle` |
 | `direction` | string | No | `backward` (who calls me) / `forward` (what I call) / `both`. Default: backward |
 
-**Risk scoring**: Two-phase analysis. First, BFS (depth 3) discovers direct and indirect callers along the call graph, determining the risk level (by number of affected nodes). Then, the Dice algorithm (Random Walk, 1000 walks x 10 steps x 0.85 damping) calculates a complexity score using the formula `coverage * 0.5 + fanOut * 2.0 + fanIn * 1.0`, normalized to 0-100. Complexity tiers: Simple(<20) / Medium(<50) / High(<80) / Extreme. When no direct callers exist, outputs "safe to modify."
+**Target lookup is exact only**: if the file path has no such symbol, or the name differs in case or is only a prefix, the tool never analyses a different symbol in its place. It returns where the name is defined (or similar names) so the caller can retry with `file_path:symbol_name`. When a name has several definitions, the most recently indexed one is analysed, and the output names the analysed target and lists the other definitions.
 
-**Output**: Risk level, complexity score, affected node count, direct caller list (top 10, with file path and line number), indirect caller list (top 20, with file path and line number, sorted by BFS distance). When no direct callers exist, outputs "safe to modify."
+**Risk scoring**: Two-phase analysis. First, BFS (depth 3) discovers direct and indirect callers along the call graph, determining the risk level (by number of affected nodes). Then, the Dice algorithm (Random Walk, 1000 walks x 10 steps x 0.85 damping) calculates a complexity score using the formula `coverage * 0.5 + fanOut * 2.0 + fanIn * 1.0`, normalized to 0-100. Complexity tiers: Simple(<20) / Medium(<50) / High(<80) / Extreme. When no direct callers exist, the output says no obvious static callers were found and states that this does not mean the change is safe.
+
+**Output**: the analysed target, risk level, complexity score, affected node count, direct caller list (top 10, with file path and line number), indirect caller list (top 20, with file path and line number, sorted by BFS distance).
 
 ---
 

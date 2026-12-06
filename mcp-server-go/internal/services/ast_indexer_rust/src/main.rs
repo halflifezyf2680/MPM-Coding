@@ -2289,6 +2289,98 @@ struct AnalysisResult {
     indirect_callers: Vec<CallerInfo>,
     risk_level: String,
     modification_checklist: Vec<String>,
+    target_file: String,
+    target_line: usize,
+    same_name_count: usize,
+    same_name_defs: Vec<SymbolSite>,
+}
+
+// 一处符号定义的位置
+#[derive(Serialize)]
+struct SymbolSite {
+    file_path: String,
+    line_start: usize,
+}
+
+// 同名定义最多回报几处
+const SAME_NAME_SITES_LIMIT: usize = 5;
+
+// 路径后缀条件：{col} 等于 {param}，或以 "/" + {param} 结尾（按整段匹配，tools/a.go 不会命中 xtools/a.go）。
+// 不用 LIKE：路径里的 _ 和 % 会被当成通配符，ASCII 还会大小写不敏感。
+fn path_suffix_condition(col: &str, param: &str) -> String {
+    format!("({col} = {param} OR substr({col}, -length({param}) - 1) = '/' || {param})")
+}
+
+fn row_to_symbol(row: &rusqlite::Row) -> Result<Node> {
+    Ok(Node {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        qualified_name: row.get(2)?,
+        file_path: row.get(3)?,
+        line_start: row.get(4)?,
+        line_end: row.get(5)?,
+        node_type: row.get(6)?,
+        signature: None,
+        calls: vec![],
+    })
+}
+
+// 按 "路径:名字" 或 "名字" 精确定位目标符号，查不到返回 None，不回退到别的符号：
+// 名字必须完全相等（区分大小写）；带路径时，该路径须是索引库路径本身或它的整段后缀。
+// 同名多定义都命中时取最近索引的一处，其余定义由 same_name_definitions 回报，交给调用方消歧。
+fn locate_target(conn: &Connection, query: &str) -> Result<Option<Node>> {
+    let (name, path) = match query.rfind(':') {
+        Some(idx) => (&query[idx + 1..], Some(query[..idx].replace('\\', "/"))),
+        None => (query, None),
+    };
+    let sql = format!(
+        "SELECT canonical_id, name, qualified_name, file_path, line_start, line_end, symbol_type
+         FROM symbols JOIN files ON symbols.file_id = files.file_id
+         WHERE name = ?1{}
+         ORDER BY files.indexed_at DESC, files.file_mtime DESC LIMIT 1",
+        match path {
+            Some(_) => format!(" AND {}", path_suffix_condition("file_path", "?2")),
+            None => String::new(),
+        }
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let node = match &path {
+        Some(path) => stmt.query_row(params![name, path], row_to_symbol).optional()?,
+        None => stmt.query_row(params![name], row_to_symbol).optional()?,
+    };
+    Ok(node)
+}
+
+// 与目标同语言族的同名定义（不含目标自身）：返回 (总数, 最近索引的至多 limit 处)。
+// 只看同语言族，与调用边的连边范围一致：跨语言的同名类型不构成歧义。
+fn same_name_definitions(conn: &Connection, target: &Node, limit: usize) -> Result<(usize, Vec<SymbolSite>)> {
+    let target_family = format!(
+        "SELECT {} FROM symbols t JOIN files ft ON ft.file_id = t.file_id WHERE t.canonical_id = ?2",
+        lang_family_sql("ft.language")
+    );
+    let filter = format!(
+        "s.name = ?1 AND s.canonical_id <> ?2 AND {} = ({target_family})",
+        lang_family_sql("f.language")
+    );
+    let total: usize = conn.query_row(
+        &format!("SELECT count(*) FROM symbols s JOIN files f ON f.file_id = s.file_id WHERE {filter}"),
+        params![target.name, target.id],
+        |r| r.get(0),
+    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT f.file_path, s.line_start FROM symbols s JOIN files f ON f.file_id = s.file_id
+         WHERE {filter} ORDER BY f.indexed_at DESC, f.file_mtime DESC LIMIT ?3"
+    ))?;
+    let sites = stmt
+        .query_map(params![target.name, target.id, limit], |row| {
+            Ok(SymbolSite {
+                file_path: row.get(0)?,
+                line_start: row.get(1)?,
+            })
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok((total, sites))
 }
 
 // 🆕 修改：使用 canonical_id
@@ -2298,107 +2390,11 @@ fn run_analyze(args: &Args) -> anyhow::Result<()> {
     // --scope 子图限定：目标符号与调用关系的两端都必须落在 scope 内；归一化后为空则与不带 scope 完全一致
     let scope = normalize_scope(args.scope.as_ref());
 
-    // 1. Locate Target Node (精确匹配优先，失败后模糊匹配)
-    // 改进：支持 "file_path:symbol" 格式的 qualified hint（解决 code_impact 名字歧义）
-    //       无 hint 时按 files.indexed_at / file_mtime 降序挑最近索引的（优先当前代码，避开 .claude 等废弃 legacy）
-    let (name_part, file_hint): (String, Option<String>) = if let Some(idx) = query_str.rfind(':') {
-        (query_str[idx + 1..].to_string(), Some(query_str[..idx].to_string()))
-    } else {
-        (query_str.to_string(), None)
-    };
+    // 1. 定位目标符号：只做精确匹配，查不到就如实返回，不回退到别的符号
+    // 支持带文件路径（"路径:名字"）消歧：flow_trace 传的就是这一种
+    let target_node = locate_target(&conn, query_str)?;
 
-    let mut where_clause = "name = ?1".to_string();
-    let mut params: Vec<String> = vec![name_part.clone()];
-    if let Some(ref h) = file_hint {
-        where_clause.push_str(" AND file_path LIKE ?");
-        params.push(format!("%{}%", h.replace('\\', "/")));
-    }
-
-    let locate_sql = format!(
-        "SELECT canonical_id, name, qualified_name, file_path, line_start, line_end, symbol_type \
-         FROM symbols JOIN files ON symbols.file_id = files.file_id \
-         WHERE {} ORDER BY files.indexed_at DESC, files.file_mtime DESC LIMIT 1",
-        where_clause
-    );
-
-    let mut stmt = conn.prepare(&locate_sql)?;
-    let target_node = if let Some(hint) = &file_hint {
-        stmt.query_row(params![&params[0], &params[1]], |row| {
-            Ok(Node {
-                id: row.get::<_, String>(0)?,
-                name: row.get(1)?,
-                qualified_name: row.get(2)?,
-                file_path: row.get(3)?,
-                line_start: row.get(4)?,
-                line_end: row.get(5)?,
-                node_type: row.get(6)?,
-                signature: None,
-                calls: vec![],
-            })
-        })
-        .optional()?
-    } else {
-        stmt.query_row(params![&params[0]], |row| {
-            Ok(Node {
-                id: row.get::<_, String>(0)?,
-                name: row.get(1)?,
-                qualified_name: row.get(2)?,
-                file_path: row.get(3)?,
-                line_start: row.get(4)?,
-                line_end: row.get(5)?,
-                node_type: row.get(6)?,
-                signature: None,
-                calls: vec![],
-            })
-        })
-        .optional()?
-    };
-
-    // 兜底：如果带 hint 没找到，退回不带 hint 的最近索引版本（保持向后兼容）
-    let target_node = target_node.or_else(|| {
-        let fallback_sql = "SELECT canonical_id, name, qualified_name, file_path, line_start, line_end, symbol_type \
-                            FROM symbols JOIN files ON symbols.file_id = files.file_id \
-                            WHERE name = ?1 ORDER BY files.indexed_at DESC, files.file_mtime DESC LIMIT 1";
-        let mut fb_stmt = conn.prepare(fallback_sql).ok()?;
-        fb_stmt.query_row(params![name_part], |row| {
-            Ok(Node {
-                id: row.get::<_, String>(0)?,
-                name: row.get(1)?,
-                qualified_name: row.get(2)?,
-                file_path: row.get(3)?,
-                line_start: row.get(4)?,
-                line_end: row.get(5)?,
-                node_type: row.get(6)?,
-                signature: None,
-                calls: vec![],
-            })
-        }).ok()
-    });
-
-    let target_node = target_node.or_else(|| {
-        // 精确匹配失败，尝试模糊匹配（同样偏好最近）
-        let fuzzy_name = format!("%{}%", name_part);
-        let fuzzy_sql = "SELECT canonical_id, name, qualified_name, file_path, line_start, line_end, symbol_type \
-                         FROM symbols JOIN files ON symbols.file_id = files.file_id \
-                         WHERE name LIKE ?1 OR qualified_name LIKE ?1 \
-                         ORDER BY files.indexed_at DESC, files.file_mtime DESC LIMIT 1";
-        let mut fuzzy_stmt = conn.prepare(fuzzy_sql).ok()?;
-        fuzzy_stmt.query_row(params![fuzzy_name], |row| {
-            Ok(Node {
-                id: row.get::<_, String>(0)?,
-                name: row.get(1)?,
-                qualified_name: row.get(2)?,
-                file_path: row.get(3)?,
-                line_start: row.get(4)?,
-                line_end: row.get(5)?,
-                node_type: row.get(6)?,
-                signature: None,
-                calls: vec![],
-            })
-        }).ok()
-    });
-
-    // --scope 下目标符号必须落在 scope 内：带 hint 没命中时，兜底匹配到的可能是 scope 外的同名符号
+    // --scope 下目标符号必须落在 scope 内
     let target_node = match (&scope, target_node) {
         (Some(scope), Some(node)) if !path_in_scope(&node.file_path, scope) => None,
         (_, node) => node,
@@ -2416,6 +2412,11 @@ fn run_analyze(args: &Args) -> anyhow::Result<()> {
             return Ok(());
         }
     };
+
+    // 同名定义只用到名字和 canonical_id：要在 target.id 被移走之前查，
+    // 也必须在路径还原成绝对路径之前查（索引库里存的是相对路径）
+    let (same_name_count, mut same_name_sites) =
+        same_name_definitions(&conn, &target, SAME_NAME_SITES_LIMIT)?;
 
     // 🆕 target.id 现在是 canonical_id (String)，不再需要 parse
     let target_id: String = target.id;
@@ -2619,6 +2620,9 @@ fn run_analyze(args: &Args) -> anyhow::Result<()> {
     };
 
     target.file_path = resolve_path(&target.file_path);
+    for site in &mut same_name_sites {
+        site.file_path = resolve_path(&site.file_path);
+    }
     for c in &mut direct_nodes {
         c.node.file_path = resolve_path(&c.node.file_path);
     }
@@ -2653,6 +2657,10 @@ fn run_analyze(args: &Args) -> anyhow::Result<()> {
         indirect_callers: indirect_nodes,
         risk_level: risk_level.to_string(),
         modification_checklist: checklist,
+        target_file: target.file_path.clone(),
+        target_line: target.line_start,
+        same_name_count,
+        same_name_defs: same_name_sites,
     };
 
     if let Some(out_path) = &args.output {
@@ -3535,8 +3543,8 @@ def main():
             .unwrap();
         let canonical_id = format!("func:{}::{}", file_path, name);
         conn.execute(
-            "INSERT INTO symbols (file_id, name, qualified_name, canonical_id, symbol_type)
-             VALUES (?1, ?2, ?2, ?3, 'function')",
+            "INSERT INTO symbols (file_id, name, qualified_name, canonical_id, symbol_type, line_start, line_end)
+             VALUES (?1, ?2, ?2, ?3, 'function', 1, 1)",
             params![file_id, name, canonical_id],
         )
         .unwrap();
@@ -3689,5 +3697,84 @@ def main():
         assert_eq!(relink_calls(&tx).unwrap(), (0, 0, 1));
         assert_eq!(callee_id_of(&tx, call), Some(pkg_shared));
         tx.commit().unwrap();
+    }
+
+    // 测试夹具：按指定的索引时间插入文件（定位与同名清单都按最近索引优先）
+    fn insert_file_indexed_at(conn: &Connection, file_path: &str, language: &str, indexed_at: i64) -> i64 {
+        conn.execute(
+            "INSERT INTO files (file_path, file_hash, language, indexed_at, updated_at)
+             VALUES (?1, 'hash', ?2, ?3, 0)",
+            params![file_path, language, indexed_at],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    // locate_target 的结果压成 (名字, 文件)，便于断言
+    fn located(conn: &Connection, query: &str) -> Option<(String, String)> {
+        locate_target(conn, query)
+            .unwrap()
+            .map(|n| (n.name, n.file_path))
+    }
+
+    // 目标定位只做精确匹配：不换文件、不换名字，也不做大小写容错
+    #[test]
+    fn locate_target_is_exact_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let tools = insert_file_indexed_at(&conn, "internal/tools/a.go", "go", 20);
+        let core = insert_file_indexed_at(&conn, "internal/core/a.go", "go", 10);
+        insert_symbol(&conn, tools, "Handle");
+        insert_symbol(&conn, core, "Handle");
+        insert_symbol(&conn, tools, "handleRequest");
+
+        // 不带路径：同名取最近索引的一处
+        assert_eq!(
+            located(&conn, "Handle"),
+            Some(("Handle".into(), "internal/tools/a.go".into()))
+        );
+        // 带路径：路径可以是整段后缀，但必须落在路径段边界上
+        assert_eq!(
+            located(&conn, "tools/a.go:Handle").map(|n| n.1),
+            Some("internal/tools/a.go".into())
+        );
+        assert_eq!(
+            located(&conn, "internal/core/a.go:Handle").map(|n| n.1),
+            Some("internal/core/a.go".into())
+        );
+        assert_eq!(located(&conn, "ols/a.go:Handle"), None);
+
+        // 文件里没有这个符号、名字大小写不同、名字只是前缀：都查不到
+        assert_eq!(located(&conn, "internal/tools/missing.go:Handle"), None);
+        assert_eq!(located(&conn, "handle"), None);
+        assert_eq!(located(&conn, "handleRe"), None);
+        assert_eq!(
+            located(&conn, "internal/tools/a.go:handleRequest").map(|n| n.0),
+            Some("handleRequest".into())
+        );
+    }
+
+    // 同名定义只回报同语言族的，不含目标自身，按最近索引排序
+    #[test]
+    fn same_name_definitions_are_same_family_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let go_a = insert_file_indexed_at(&conn, "pkg/a.go", "go", 30);
+        let go_b = insert_file_indexed_at(&conn, "pkg/b.go", "go", 20);
+        let go_c = insert_file_indexed_at(&conn, "pkg/c.go", "go", 10);
+        let ts = insert_file_indexed_at(&conn, "web/x.ts", "ts", 40);
+        insert_symbol(&conn, go_a, "Shared");
+        insert_symbol(&conn, go_b, "Shared");
+        insert_symbol(&conn, go_c, "Shared");
+        insert_symbol(&conn, ts, "Shared");
+
+        let target = locate_target(&conn, "pkg/a.go:Shared").unwrap().unwrap();
+        let (total, sites) = same_name_definitions(&conn, &target, 5).unwrap();
+        assert_eq!(total, 2);
+        let paths: Vec<&str> = sites.iter().map(|s| s.file_path.as_str()).collect();
+        assert_eq!(paths, ["pkg/b.go", "pkg/c.go"]);
+
+        let (total, sites) = same_name_definitions(&conn, &target, 1).unwrap();
+        assert_eq!((total, sites.len()), (2, 1));
     }
 }

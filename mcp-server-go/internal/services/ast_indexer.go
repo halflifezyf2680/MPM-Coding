@@ -100,7 +100,17 @@ type ImpactResult struct {
 	DirectCallers         []CallerInfo `json:"direct_callers"`
 	IndirectCallers       []CallerInfo `json:"indirect_callers"`
 	ModificationChecklist []string     `json:"modification_checklist"`
+	TargetFile            string       `json:"target_file"`
+	TargetLine            int          `json:"target_line"`
+	SameNameCount         int          `json:"same_name_count"`
+	SameNameDefs          []SymbolSite `json:"same_name_defs"`
 	Message               string       `json:"message,omitempty"`
+}
+
+// SymbolSite 一处符号定义的位置
+type SymbolSite struct {
+	FilePath  string `json:"file_path"`
+	LineStart int    `json:"line_start"`
 }
 
 // IndexResult 索引结果 (--mode index)

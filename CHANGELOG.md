@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 同名函数的调用边按“同文件 → 同目录 → 最先索引”解析：此前一律连到最先索引的那个同名符号，与调用方是否同包无关
 - `scope` 改为真正的结果过滤：`code_search` / `flow_trace` 只返回目录内的符号与调用关系；此前在符号模式下无效，且每次调用都会重做该目录的索引
 - `flow_trace` / `code_impact` 不再按裸名字回退连边，也不再因个别悬空调用边整次失败：此前会把调用连到别的语言里的同名符号，坏边则直接报 `exit status 1`；索引器的报错原因现随错误一并返回
+- `code_impact` 定位目标符号不再回退：文件路径里没有该符号、名字大小写不同或只是前缀时，如实报找不到并返回定义位置或相近符号；此前会换成别的符号来分析，而输出标题仍是传入的名字
+- `code_impact` / `flow_trace` 遇到同名符号时写明实际分析的是哪一处，并列出其余定义的位置
 - `initialize_project` 重复调用不再泄漏文件监听器，也不再覆盖已有的 `visualize_history.py`；返回信息如实说明索引尚未就绪
 
 ### Removed

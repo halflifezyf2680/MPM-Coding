@@ -45,8 +45,9 @@ func RegisterAnalysisTools(s *server.MCPServer, sm *SessionManager, ai *services
 
 参数：
   symbol_name (必填)
-    要分析的符号名（函数名或类名）
-    注意：必须是精确的代码符号，不支持字符串搜索
+    要分析的符号名（函数名或类名），区分大小写
+    同名符号有多处时，用 "文件路径:符号名" 精确指定，如 "internal/tools/a.go:handle"
+    注意：必须是精确的代码符号，不支持字符串搜索；查不到时返回定义位置或相近符号
   
   direction (默认: backward)
     - backward: 谁调用了我（影响上游）
@@ -121,6 +122,19 @@ type flowTraceSnapshot struct {
 	InternalOut int
 	SideEffects []string
 	Stages      []string
+}
+
+// sameNameLine 同名定义提示；目标没有歧义时返回空串
+func (s *flowTraceSnapshot) sameNameLine() string {
+	res := s.Backward
+	if res == nil {
+		res = s.Forward
+	}
+	if res == nil || res.SameNameCount == 0 {
+		return ""
+	}
+	return fmt.Sprintf("- ⚠️ 同名定义还有 %d 处，这里只追踪上面这一处：%s。要追踪别的定义，用 `文件路径:符号名` 或 `scope` 指定。\n",
+		res.SameNameCount, sameNameSites(res.SameNameDefs))
 }
 
 func normalizeFlowMode(mode string) string {
@@ -802,6 +816,10 @@ func wrapFlowTrace(sm *SessionManager, ai *services.ASTIndexer) server.ToolHandl
 			sb.WriteString(fmt.Sprintf("#### 候选入口 `%s`\n", n.Name))
 			sb.WriteString(fmt.Sprintf("- 类型: `%s` | 位置: `%s:%d` | score=%.1f\n", snap.NodeKind, n.FilePath, n.LineStart, snap.Score))
 			sb.WriteString(fmt.Sprintf("- 跨文件连接: inbound=%d, outbound=%d\n", snap.ExternalIn, snap.ExternalOut))
+			// 带 scope 时调用方已经限定过范围，同名提示留给不带 scope 的情况
+			if scope == "" {
+				sb.WriteString(snap.sameNameLine())
+			}
 
 			upNamesPreview := make([]string, 0)
 			downNamesPreview := make([]string, 0)
@@ -935,19 +953,99 @@ func wrapImpact(sm *SessionManager, ai *services.ASTIndexer) server.ToolHandlerF
 		}
 
 		if astResult == nil || astResult.Status != "success" {
-			errorMessage := fmt.Sprintf("⚠️ `%s` 不是代码函数/类定义。\n\n", args.SymbolName)
-			errorMessage += "> 如果要搜索**字符串**，用 **Grep** 工具\n"
-			errorMessage += "> 如果要查找**函数定义**，用 **code_search** 工具"
-			return mcp.NewToolResultText(errorMessage), nil
+			return mcp.NewToolResultError(impactNotFoundMessage(ai, sm.ProjectRoot, args.SymbolName, parsedSym, parsedF)), nil
 		}
 
 		return mcp.NewToolResultText(renderImpactAlarm(args.SymbolName, astResult)), nil
 	}
 }
 
+// impactNotFoundMessage 说明目标为什么没找到，并列出可改用的符号：
+// 带了文件路径但该文件里没有这个名字时，列出这个名字的全部定义位置；否则列出名字相近的符号。
+// 目标定位只做精确匹配，不回退到别的符号，消歧交给调用方。
+func impactNotFoundMessage(ai *services.ASTIndexer, projectRoot, symbolName, name, file string) string {
+	lookup := symbolName
+	if name != "" {
+		lookup = name
+	}
+
+	var sb strings.Builder
+	if file != "" && name != "" {
+		sb.WriteString(fmt.Sprintf("❌ 文件 `%s` 里没有名为 `%s` 的定义。\n\n", file, name))
+	} else {
+		sb.WriteString(fmt.Sprintf("❌ 未找到符号: `%s`。\n\n", symbolName))
+	}
+
+	search, err := ai.SearchSymbol(projectRoot, lookup)
+	if err != nil || search == nil {
+		sb.WriteString("符号名区分大小写，用 `code_search` 确认确切名字后重试。")
+		return sb.String()
+	}
+
+	sameName := make([]services.CandidateMatch, 0, len(search.Candidates))
+	related := make([]services.CandidateMatch, 0, len(search.Candidates))
+	seen := map[string]bool{}
+	add := func(n *services.Node) {
+		if n == nil {
+			return
+		}
+		key := fmt.Sprintf("%s:%d", n.FilePath, n.LineStart)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		if n.Name == lookup {
+			sameName = append(sameName, services.CandidateMatch{Node: *n})
+		} else {
+			related = append(related, services.CandidateMatch{Node: *n})
+		}
+	}
+	add(search.FoundSymbol)
+	for _, c := range search.Candidates {
+		add(&c.Node)
+	}
+
+	sections := make([]string, 0, 2)
+	if len(sameName) > 0 {
+		sections = append(sections, fmt.Sprintf(
+			"**`%s` 定义在以下位置**，用 `文件路径:符号名` 重新调用可精确指定：\n%s",
+			lookup, formatCandidates(sameName, 5)))
+	}
+	if len(related) > 0 {
+		sections = append(sections, "**名字相近的符号：**\n"+formatCandidates(related, 5))
+	}
+	return sb.String() + strings.Join(sections, "\n")
+}
+
+// formatCandidates 把候选符号渲染成 "名字 @ 路径:行" 的编号列表
+func formatCandidates(candidates []services.CandidateMatch, limit int) string {
+	var sb strings.Builder
+	for i, c := range candidates {
+		if i >= limit {
+			break
+		}
+		sb.WriteString(fmt.Sprintf("%d. `%s` @ %s:%d\n", i+1, c.Node.Name, c.Node.FilePath, c.Node.LineStart))
+	}
+	return sb.String()
+}
+
+// sameNameSites 把同名定义位置拼成一行
+func sameNameSites(sites []services.SymbolSite) string {
+	parts := make([]string, 0, len(sites))
+	for _, s := range sites {
+		parts = append(parts, fmt.Sprintf("%s:%d", s.FilePath, s.LineStart))
+	}
+	return strings.Join(parts, "、")
+}
+
 func renderImpactAlarm(symbolName string, astResult *services.ImpactResult) string {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("## `%s` 改动风险报警\n\n", symbolName))
+	sb.WriteString(fmt.Sprintf("> 分析对象: `%s:%d`\n", astResult.TargetFile, astResult.TargetLine))
+	if astResult.SameNameCount > 0 {
+		sb.WriteString(fmt.Sprintf("> ⚠️ 同名定义还有 %d 处，本报警只针对上面这一处：%s。要分析别的定义，用 `文件路径:符号名` 指定。\n",
+			astResult.SameNameCount, sameNameSites(astResult.SameNameDefs)))
+	}
 	sb.WriteString("> 这是基于静态索引的报警面板，不是完整影响范围证明；有明显风险时，改之前先看这些点。\n\n")
 	sb.WriteString(fmt.Sprintf("**风险**: %s | **复杂度**: %.0f | **影响节点**: %d\n\n",
 		astResult.RiskLevel, astResult.ComplexityScore, astResult.AffectedNodes))

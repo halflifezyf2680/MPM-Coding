@@ -123,6 +123,12 @@ func TestIndexLifecycle_GuardAndScopeFilter(t *testing.T) {
 		}
 		return callIndexTool(t, wrapFlowTrace(sm, ai), "flow_trace", args)
 	}
+	impact := func(args map[string]any) (string, bool) {
+		if _, ok := args["direction"]; !ok {
+			args["direction"] = "backward"
+		}
+		return callIndexTool(t, wrapImpact(sm, ai), "code_impact", args)
+	}
 
 	// 未初始化：拦截并提示 initialize_project，且不创建索引库
 	out, isErr := search(map[string]any{"query": "Shared"})
@@ -272,6 +278,42 @@ func TestIndexLifecycle_GuardAndScopeFilter(t *testing.T) {
 	// 调用边只在同语言族内按名字连：Go 里的 TsOnly() 调用不能连到 TS 的同名函数
 	if out, isErr = trace(map[string]any{"symbol_name": "TsOnly", "direction": "backward"}); isErr || strings.Contains(out, "CallerA") {
 		t.Fatalf("A call must not be linked across language families by bare name, got err=%v:\n%s", isErr, out)
+	}
+
+	// 同名提示：不带 scope 时如实说明还有别的定义，不把一处当成全部
+	out, isErr = trace(map[string]any{"symbol_name": "Shared", "direction": "backward"})
+	if isErr || !strings.Contains(out, "同名定义还有 1 处") || !strings.Contains(out, "alpha/shared.go") || !strings.Contains(out, "beta/shared.go") {
+		t.Fatalf("flow_trace must flag the other definitions of an ambiguous symbol, got err=%v:\n%s", isErr, out)
+	}
+
+	// code_impact 定位目标只做精确匹配：查不到就给出定义位置或相近符号，不换一个符号来分析
+	cases := []struct {
+		name     string
+		symbol   string
+		contains []string
+	}{
+		{"wrong file", "alpha/missing.go:Shared", []string{"没有名为 `Shared` 的定义", "alpha/shared.go", "beta/shared.go"}},
+		{"case variant", "shared", []string{"未找到符号: `shared`", "名字相近的符号"}},
+		{"partial name", "Shar", []string{"未找到符号: `Shar`"}},
+	}
+	for _, tc := range cases {
+		if out, isErr = impact(map[string]any{"symbol_name": tc.symbol}); !isErr {
+			t.Fatalf("code_impact must not analyse another symbol for %s, got:\n%s", tc.name, out)
+		}
+		for _, want := range tc.contains {
+			if !strings.Contains(out, want) {
+				t.Fatalf("code_impact output for %s must contain %q, got:\n%s", tc.name, want, out)
+			}
+		}
+	}
+	// 命中时写明实际分析的是哪个符号，有同名定义时一并提示
+	if out, isErr = impact(map[string]any{"symbol_name": "alpha/shared.go:Shared"}); isErr ||
+		!strings.Contains(out, "分析对象") || !strings.Contains(out, "alpha/shared.go:3") || !strings.Contains(out, "同名定义还有 1 处") {
+		t.Fatalf("code_impact must name the analysed symbol and flag other definitions, got err=%v:\n%s", isErr, out)
+	}
+	if out, isErr = impact(map[string]any{"symbol_name": "alpha/caller.go:CallerA"}); isErr ||
+		strings.Contains(out, "同名定义") || !strings.Contains(out, "alpha/caller.go:3") {
+		t.Fatalf("an unambiguous target must not carry a same-name warning, got err=%v:\n%s", isErr, out)
 	}
 
 	// 索引库被删：拦截并提示初始化，而不是静默重建
