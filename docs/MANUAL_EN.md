@@ -90,7 +90,7 @@ Initialize project environment. **Prerequisite for all other operations.**
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `project_root` | string | No | Absolute path to project root. Auto-detected if empty. |
-| `force_full_index` | boolean | No | Force full indexing. Default: false. |
+| `force_full_index` | boolean | No | Full rebuild: re-parse every file and re-link all call edges. Use when the index is broken. Default: false, incremental by file changes. |
 | `skip_rules` | boolean | No | Skip AGENTS.md protocol injection. Before calling, the LLM checks its own context: pass true if the system prompt already contains the MPM protocol (e.g. a user-level AGENTS.md) to avoid double injection. Default: false. |
 
 **Full behavior**:
@@ -99,19 +99,24 @@ Initialize project environment. **Prerequisite for all other operations.**
 2. **Legacy migration**: When `.mcp-data` (old format) is detected, automatically migrates to `.mpm-data` (rename or copy+fallback), leaving `MIGRATED.txt` after migration
 3. **Tech stack detection**: Recursively scans file extensions (max depth 8 levels), detects 6 tech stacks (Python / Frontend / Go / Rust / C++ / Java), integrates `.gitignore` parsing to ignore directories
 4. **Create data directory**: `.mpm-data/` (SQLite databases + index files)
-5. **Initialize memory layer**: `mcp_memory.db` (Memo / Task / Hook); experience facts live in `known-facts.md` at the project root
-6. **Start AST index build in background**: Two-phase strategy (full index first -> whitelist fallback), executes asynchronously without blocking
-7. **Start file monitoring**: 2000ms debounce, changes marked as stale, triggers incremental indexing on next tool call
+5. **Initialize memory layer**: `mcp_memory.db` (Memo / Hook); experience facts live in `known-facts.md` at the project root
+6. **Start AST index build in background**: Two-phase strategy (full index first -> whitelist fallback), executes asynchronously without blocking; the response states plainly that the index is not ready yet
+7. **Start file monitoring**: 2000ms debounce, changes marked as stale, triggers incremental indexing on next tool call; re-initialization stops the previous project's watcher first
 8. **Inject project protocol**: injects the MPM protocol as a marker-delimited block at the top of the project root `AGENTS.md` (idempotent replacement, content outside the block untouched), loaded automatically by clients
 
-**Project root detection** (auto-executed when left empty, 4-level strategy):
+**Index-tool entry guard** (shared by code_search / project_map / flow_trace / code_impact): when the project is unbound, the index database is missing, a background build is still running, or the last build failed, the tool intercepts the call and asks for `initialize_project` instead of silently rebuilding the index. A deleted index database is intercepted the same way and only comes back after an explicit initialize.
 
-| Priority | Strategy |
-|----------|----------|
-| 1 | Search upward for `.mpm-data/project_config.json` anchor |
-| 2 | Bounded BFS downward search (depth <= 3, max 200 directories) |
-| 3 | Environment variables `MPM_PROJECT_ROOT`, `WORKSPACE_FOLDER`, etc. |
-| 4 | CWD fallback + project marker file check |
+**Project root binding** (three-tier trust chain, executed at startup and when left empty):
+
+| Tier | Signal | Semantics | Behavior |
+|------|--------|-----------|----------|
+| 1 | `MPM_PROJECT_ROOT` env (the only explicit channel) | Present declaration | Invalid/missing path → refuse to bind with an error, no crash |
+| 2 | Search upward from CWD for `.mpm-data/project_config.json` anchor | Recovery of a past declaration (the initialize_project confirmation) | Validates anchor root matches its directory (clone-carried/moved anchors are void); on failure falls through to tier 3 with a log line |
+| 3 | CWD + VCS markers (`.git/.svn/.hg`) | Convention fallback when nothing is declared | Stops non-VCS client directories; monorepo subpackage launches recover the root via tier 2 |
+
+- Binding essentials (source / root / DB path) are logged at startup; memo and system_hook echo the target DB in write responses — a wrong binding is exposed in a single call.
+- Per client: ZCode / Claude Code / Codex work zero-config (cwd is the root); when the client's working directory is not the project root (e.g. desktop agent profile dirs), set `MPM_PROJECT_ROOT` or run `initialize_project` first; mcpb installs expose the `MPM_PROJECT_ROOT` field.
+- MCP roots: not integrated. Trigger condition = first real-world case of "client cwd ≠ root AND rootsCapability declared"; then roots/list joins as the signal below env.
 
 ---
 
@@ -185,7 +190,7 @@ AST-level symbol lookup. Use when you know the name but can't find the location.
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `query` | string | Yes | Symbol name (not natural language) |
-| `scope` | string | No | Directory scope (relative path) |
+| `scope` | string | No | Result filter: only results inside this directory are returned (project-relative path, may point at a single file). Empty = entire project. Matched on path-segment boundaries |
 | `search_type` | string | No | `any` / `function` / `class`. Default: any. `class` also matches struct/interface/typedef/namespace |
 
 **Search strategy -- 5-layer degradation + ripgrep deep context reverse lookup**:
@@ -232,7 +237,7 @@ Call chain tracing engine. Establishes code reading paths.
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `symbol_name` | string | Yes | Function name, class name, or file path. Auto-detected by the system. Supports: `handleRequest`, `internal/tools/a.go`, `internal/tools/a.go:handleRequest` |
-| `scope` | string | No | Directory scope (relative path) |
+| `scope` | string | No | Result filter: only results inside this directory are returned (project-relative path, may point at a single file). Empty = entire project. Matched on path-segment boundaries |
 | `direction` | string | No | `backward` / `forward` / `both`. Default: both |
 | `mode` | string | No | `brief` / `standard` / `deep`. Default: brief |
 | `max_nodes` | int | No | Max nodes. Default: 40, upper limit: 120 |
@@ -358,12 +363,12 @@ Search history. Check before modifying code to avoid repeating past mistakes.
 
 The single source of truth for project experience facts: `known-facts.md` in the project root, a four-column markdown table (status/type/content/scope), committed to git, human-readable, maintainable by external scripts.
 
-Design principle: **zero automatic evolution** — status (active/candidate/rejected) only flips via manual edits, scripts, or the gate-fail hint; writes take effect on the next round (tools read the file directly every call, no cache, no index).
+Design principle: **zero automatic evolution** — status (active/candidate/rejected) only flips via manual edits or scripts; edits take effect on the next round (tools read the file directly every call, no cache, no index).
 
 | Stage | Mechanism |
 |-------|-----------|
 | Read | `system_recall` hits the fact table when keywords are present: active filter + type priority (rules/pitfalls before success patterns) + hit-weighted ranking + one line per fact + file path appended (Read it yourself for details); empty keywords skip facts |
-| Write 1 | `memo` optional field `fact_observations`: appends candidate rows after saving |
+| Write | Manual edits / external scripts only. The former `memo` optional field `fact_observations` (auto-append candidate) has been removed: candidates had no review outlet — accumulate-only (hundreds of dead rows with zero recall in practice) |
 | Governance | recall warns when active rows exceed 20; dedup/compaction/status flips belong to git code review and scripts |
 
 The `known_facts` strategy engine (before/after_action modes + confidence evolution + fact_events audit) has been removed: zero real-world calls in three months, evolution outputs had no consumer, and the self-reported reward loop was unreliable.
@@ -442,9 +447,9 @@ flow_trace(symbol_name="internal/service/user.go")          -> file mode, auto-f
 system_recall(keywords="ble reconnect crash")
   -> hits the fact table + memo history (writes effective next round, no restart needed)
 
-// After task completion / gate failure: deposit reusable experience
-memo(items=[{...}],
-  fact_observations=["Under condition X you should Y"])   // optional, appends candidate rows to known-facts.md
+// Deposit reusable experience: goes into memo (category="pitfall"), recall-searchable;
+// high signal-to-noise rules then get hand-written into known-facts.md active rows
+memo(items=[{category:"pitfall", ...}])
 ```
 
 ### 3.6 Blocked

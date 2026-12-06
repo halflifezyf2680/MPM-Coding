@@ -16,33 +16,14 @@ const (
 	LegacyDataDirName = ".mcp-data"
 	// ProjectConfigFile is the project configuration filename
 	ProjectConfigFile = "project_config.json"
-
-	// Descendant scan bounds
-	maxDescendantDepth       = 3
-	maxDescendantDirsVisited = 200
 )
 
-// skipDirsInDescendantScan are directories to skip during descendant scan
-var skipDirsInDescendantScan = map[string]bool{
-	"node_modules":  true,
-	"target":        true,
-	"vendor":        true,
-	".git":          true,
-	".mpm-data":     true,
-	".mcp-data":     true,
-	".idea":         true,
-	".vscode":       true,
-	".mvn":          true,
-	"__pycache__":   true,
-	".tox":          true,
-	".nox":          true,
-	".pytest_cache": true,
-	"dist":          true,
-	"build":         true,
-	"out":           true,
-	"bin":           true,
-	"pkg":           true,
-}
+// 绑定信号来源（启动日志三要素之一）
+const (
+	BindSourceEnv    = "env"    // MPM_PROJECT_ROOT 显式声明（当下）
+	BindSourceAnchor = "anchor" // project_config.json 锚点（历史声明的恢复）
+	BindSourceCWD    = "cwd"    // 无任何声明时的约定兜底
+)
 
 // ProjectConfig represents the project configuration
 type ProjectConfig struct {
@@ -50,42 +31,40 @@ type ProjectConfig struct {
 	InitializedAt string `json:"initialized_at"`
 }
 
-// DetectProjectRoot 探测当前活跃项目路径
-// 优先级：向上搜索锚点 > 向下有界扫描 > 环境变量 > CWD 项目标识
-func DetectProjectRoot() string {
+// DetectProjectRoot 三层信任链定位项目根，返回 (root, source)。
+// 设计度量衡：猜测归零——每个信号必须是声明或约定，不得是目录内容猜测。
+//  1. env（当下声明）：MPM_PROJECT_ROOT 唯一显式通道；指向不存在路径→拒绝绑定（fail-fast）。
+//  2. anchor（历史声明的恢复）：cwd 向上搜 initialize_project 写过的锚点，
+//     校验 root 与锚点所在目录一致（clone 携带的跨机器锚点视为无效）。
+//  3. cwd（约定兜底）：信任客户端把项目根设为 cwd 的约定，VCS 标识作最后一道统计性网。
+//
+// 未绑定返回 ("", "")，调用方以 initialize_project 显式接手。
+func DetectProjectRoot() (string, string) {
+	// 第一层 env。显式声明指向坏路径时整体拒绝绑定（fail-fast，不降级）：
+	// 过期的永久 env（如 shell profile 里的 export）若降级到 cwd 会静默绑到别的项目。
+	if v := strings.TrimSpace(os.Getenv("MPM_PROJECT_ROOT")); v != "" {
+		abs, err := filepath.Abs(v)
+		if err == nil && ValidateProjectPath(abs) {
+			return abs, BindSourceEnv
+		}
+		fmt.Fprintf(os.Stderr, "[MPM][ERROR] MPM_PROJECT_ROOT=%s 路径非法或不存在，拒绝绑定（可 initialize_project 显式指定）\n", v)
+		return "", ""
+	}
+
+	// 第二层 anchor
 	cwd, _ := os.Getwd()
-
-	// 1. 最高优先级：从 CWD 向上搜索 .mpm-data/project_config.json（项目锚点）
 	if root := findProjectRootByAnchor(cwd); root != "" {
-		return root
+		return root, BindSourceAnchor
 	}
 
-	// 2. 向下有界扫描：在子目录中搜索锚点（CWD可能是workspace聚合目录）
-	if root := findProjectRootByDescendantScan(cwd); root != "" {
-		return root
-	}
-
-	// 3. 其次信任 IDE 显式提供的环境变量
-	envKeys := []string{"MPM_PROJECT_ROOT", "WORKSPACE_FOLDER", "SESSION_DIR", "VSCODE_CWD", "INIT_CWD"}
-	for _, k := range envKeys {
-		val := strings.TrimSpace(os.Getenv(k))
-		if val != "" {
-			abs, err := filepath.Abs(val)
-			if err == nil && ValidateProjectPath(abs) {
-				return abs
-			}
-		}
-	}
-
-	// 4. 最后选择当前工作目录 (CWD)，但必须通过项目根门槛检查
+	// 第三层 cwd
 	if cwd != "" {
-		abs, err := filepath.Abs(cwd)
-		if err == nil && ValidateProjectPath(abs) && looksLikeProjectRoot(abs) {
-			return abs
+		if abs, err := filepath.Abs(cwd); err == nil && ValidateProjectPath(abs) && looksLikeProjectRoot(abs) {
+			return abs, BindSourceCWD
 		}
 	}
 
-	return ""
+	return "", ""
 }
 
 // findProjectRootByAnchor 从指定路径向上搜索 .mpm-data/project_config.json
@@ -104,6 +83,7 @@ func findProjectRootByAnchor(startPath string) string {
 			if root := validateProjectConfig(configPath); root != "" {
 				return root
 			}
+			fmt.Fprintf(os.Stderr, "[MPM][WARN] 锚点校验失败(root 与锚点所在目录不一致或路径无效)，视为无锚点: %s\n", configPath)
 		}
 
 		// 兼容旧目录名（仅当新目录不存在时）
@@ -112,6 +92,7 @@ func findProjectRootByAnchor(startPath string) string {
 			if root := validateProjectConfig(legacyConfigPath); root != "" {
 				return root
 			}
+			fmt.Fprintf(os.Stderr, "[MPM][WARN] 锚点校验失败(root 与锚点所在目录不一致或路径无效)，视为无锚点: %s\n", legacyConfigPath)
 		}
 
 		// 向上一级
@@ -126,95 +107,9 @@ func findProjectRootByAnchor(startPath string) string {
 	return ""
 }
 
-// findProjectRootByDescendantScan 在子目录中有界搜索项目锚点
-// 约束：最大深度3层，最多访问200个目录，跳过重量级目录
-// 如果找到唯一一个有效项目则返回；多个时返回空并警告
-func findProjectRootByDescendantScan(startPath string) string {
-	absStart, err := filepath.Abs(startPath)
-	if err != nil {
-		return ""
-	}
-
-	var candidates []string
-	visitedCount := 0
-
-	// BFS遍历，带深度限制
-	type dirEntry struct {
-		path  string
-		depth int
-	}
-	queue := []dirEntry{{path: absStart, depth: 0}}
-
-	for len(queue) > 0 && visitedCount < maxDescendantDirsVisited {
-		current := queue[0]
-		queue = queue[1:]
-
-		// 检查是否超出深度限制
-		if current.depth > maxDescendantDepth {
-			continue
-		}
-
-		visitedCount++
-		if visitedCount > maxDescendantDirsVisited {
-			break
-		}
-
-		// 检查当前目录是否包含项目锚点
-		configPath := filepath.Join(current.path, DataDirName, ProjectConfigFile)
-		if root := validateProjectConfig(configPath); root != "" {
-			candidates = append(candidates, root)
-			// 找到锚点后不再向该目录的子目录搜索
-			continue
-		}
-
-		// 兼容旧目录名
-		legacyConfigPath := filepath.Join(current.path, LegacyDataDirName, ProjectConfigFile)
-		if root := validateProjectConfig(legacyConfigPath); root != "" {
-			candidates = append(candidates, root)
-			continue
-		}
-
-		// 读取子目录并加入队列
-		entries, err := os.ReadDir(current.path)
-		if err != nil {
-			continue
-		}
-
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				continue
-			}
-			name := entry.Name()
-			// 跳过隐藏目录和重量级目录
-			if strings.HasPrefix(name, ".") && name != "." && name != ".." {
-				// 允许 .mpm-data/.mcp-data 作为锚点目录，但它们已经在skipDirsInDescendantScan中
-			}
-			if skipDirsInDescendantScan[name] {
-				continue
-			}
-
-			childPath := filepath.Join(current.path, name)
-			queue = append(queue, dirEntry{path: childPath, depth: current.depth + 1})
-		}
-	}
-
-	// 处理搜索结果
-	switch len(candidates) {
-	case 0:
-		return ""
-	case 1:
-		return candidates[0]
-	default:
-		// 多个候选，拒绝猜测，输出警告
-		fmt.Fprintf(os.Stderr, "[MPM][WARN] 在子目录中发现多个项目锚点，请显式指定 project_root：\n")
-		for i, c := range candidates {
-			fmt.Fprintf(os.Stderr, "  [%d] %s\n", i+1, c)
-		}
-		return ""
-	}
-}
-
-// validateProjectConfig 验证并读取项目配置
+// validateProjectConfig 验证并读取项目配置。
+// 一致性校验：锚点内 root 必须与锚点文件所在的项目目录一致——
+// clone 携带的跨机器锚点（root 指向原机器路径）与移动过的项目目录均视为无效锚点。
 func validateProjectConfig(configPath string) string {
 	data, err := os.ReadFile(configPath)
 	if err != nil {
@@ -226,10 +121,10 @@ func validateProjectConfig(configPath string) string {
 		return ""
 	}
 
-	// 验证配置中的路径存在且合法
 	if config.ProjectRoot != "" {
 		abs, err := filepath.Abs(config.ProjectRoot)
-		if err == nil && ValidateProjectPath(abs) {
+		expectedRoot := filepath.Dir(filepath.Dir(configPath)) // <root>/.mpm-data/project_config.json
+		if err == nil && ValidateProjectPath(abs) && filepath.Clean(abs) == filepath.Clean(expectedRoot) {
 			return abs
 		}
 	}
@@ -237,25 +132,14 @@ func validateProjectConfig(configPath string) string {
 	return ""
 }
 
-// looksLikeProjectRoot 检查路径是否看起来像真正的项目根目录
-// 仅当存在项目标识文件时才返回 true，避免在 MCP server 安装目录等位置误判
+// looksLikeProjectRoot 检查路径是否看起来像真正的项目根目录。
+// 只认 VCS 强标识（.git/.svn/.hg）：构建文件（package.json 等）弱信号不触发启动期
+// 静默绑定——客户端工作目录可能恰好含构建文件（DSH profile 目录曾因此被误绑），
+// 且旧清单含 .mpm-data 自指，误绑建的 .mpm-data 会使假根永久"像项目"。
+// 无 VCS 的项目用 initialize_project 显式写锚点后由第 1/2 步锚点探测接手。
 func looksLikeProjectRoot(path string) bool {
-	// 项目标识文件/目录清单（包含新旧数据目录名）
-	projectMarkers := []string{
-		DataDirName,       // MPM 新数据目录
-		LegacyDataDirName, // MPM 旧数据目录（兼容）
-		".git",            // Git 项目
-		"go.mod",          // Go 项目
-		"package.json",    // Node.js 项目
-		"pyproject.toml",  // Python 项目
-		"Cargo.toml",      // Rust 项目
-		"pom.xml",         // Java Maven 项目
-		"build.gradle",    // Java Gradle 项目
-		".svn",            // SVN 项目
-		".hg",             // Mercurial 项目
-	}
-
-	for _, marker := range projectMarkers {
+	vcsMarkers := []string{".git", ".svn", ".hg"}
+	for _, marker := range vcsMarkers {
 		markerPath := filepath.Join(path, marker)
 		if _, err := os.Stat(markerPath); err == nil {
 			return true

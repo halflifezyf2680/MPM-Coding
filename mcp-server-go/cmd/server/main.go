@@ -22,21 +22,20 @@ func main() {
 	sm := &tools.SessionManager{Version: version}
 	ai := services.NewASTIndexer()
 
-	// 🚀 [LifeCycle] 探测并尝试自动绑定项目
-	projectRoot := core.DetectProjectRoot()
+	// 🚀 [LifeCycle] 三层信任链定位并尝试绑定项目（env > anchor > cwd）
+	projectRoot, source := core.DetectProjectRoot()
 	if projectRoot != "" {
-		fmt.Fprintf(os.Stderr, "[MCP-Go] 已锁定项目根目录: %s\n", projectRoot)
+		fmt.Fprintf(os.Stderr, "[MCP-Go] 项目绑定: 来源=%s 根=%s\n", source, projectRoot)
 		m, err := core.NewMemoryLayer(projectRoot)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[MCP-Go][ERROR] 记忆层初始化受阻: %v\n", err)
 		} else {
 			sm.Memory = m
 			sm.ProjectRoot = projectRoot
-			fmt.Fprintf(os.Stderr, "[MCP-Go] 记忆层（SSOT）与项目上下文已就绪。\n")
-
+			fmt.Fprintf(os.Stderr, "[MCP-Go] 记忆层（SSOT）就绪，目标库: %s\n", m.DBPath())
 		}
 	} else {
-		fmt.Fprintf(os.Stderr, "[MCP-Go][WARN] 无法探测项目根目录，请检查环境变量或在项目目录下运行。\n")
+		fmt.Fprintf(os.Stderr, "[MCP-Go][WARN] 未绑定项目（无 MPM_PROJECT_ROOT/锚点/VCS cwd），写库工具将拒绝；可 initialize_project 显式绑定。\n")
 	}
 
 	// 注：HUD 自动启动已移至 initialize_project 工具，不再在 server 启动时触发
@@ -50,8 +49,8 @@ func main() {
 	tools.RegisterMemoryTools(s, sm)       // 备忘与检索
 	tools.RegisterSearchTools(s, sm, ai)   // 项目地图与搜索
 	tools.RegisterAnalysisTools(s, sm, ai) // 影响分析工具
-	tools.RegisterTaskTools(s, sm)             // 钩子工具
-	tools.RegisterEnhanceTools(s, sm)          // 增强工具 (persona)
+	tools.RegisterHookTools(s, sm)         // 钩子工具
+	tools.RegisterEnhanceTools(s, sm)      // 增强工具 (persona)
 
 	fmt.Fprintf(os.Stderr, "[MCP-Go] MyProjectManager 正在启动...\n")
 

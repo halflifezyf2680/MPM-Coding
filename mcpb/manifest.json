@@ -3,7 +3,7 @@
   "name": "mpm-coding",
   "display_name": "MPM-Coding",
   "version": "2.3.5",
-  "description": "AI coding harness: AST-powered code navigation, impact analysis, phased task chains, and cross-session memory.",
+  "description": "AI coding harness: AST-powered code navigation, impact analysis, and cross-session memory.",
   "author": {
     "name": "halflifezyf2680"
   },
@@ -17,7 +17,9 @@
     "mcp_config": {
       "command": "server/linux/mpm-go",
       "args": [],
-      "env": {},
+      "env": {
+        "MPM_PROJECT_ROOT": ""
+      },
       "platform_overrides": {
         "darwin": {
           "command": "server/darwin/mpm-go",

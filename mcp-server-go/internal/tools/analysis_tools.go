@@ -29,7 +29,7 @@ type ProjectMapArgs struct {
 // FlowTraceArgs 业务流程追踪参数
 type FlowTraceArgs struct {
 	SymbolName string `json:"symbol_name" jsonschema:"description=函数名、类名或文件路径。支持以下格式：函数名如 handleRequest；文件路径如 internal/tools/analysis.go；路径+函数如 internal/tools/analysis.go:handleRequest。系统自动识别类型"`
-	Scope      string `json:"scope" jsonschema:"description=项目内相对目录路径，例如 internal/services。留空表示整个项目"`
+	Scope      string `json:"scope" jsonschema:"description=只在该目录内查找入口并追踪调用关系（项目内相对路径，如 internal/services）。留空表示整个项目"`
 	Direction  string `json:"direction" jsonschema:"default=both,enum=backward,enum=forward,enum=both,description=追踪方向"`
 	Mode       string `json:"mode" jsonschema:"default=brief,enum=brief,enum=standard,enum=deep,description=输出层级"`
 	MaxNodes   int    `json:"max_nodes" jsonschema:"default=40,description=输出节点上限"`
@@ -97,7 +97,7 @@ func RegisterAnalysisTools(s *server.MCPServer, sm *SessionManager, ai *services
 
 参数:
   symbol_name  函数名、类名或文件路径, 系统自动识别
-  scope        限定目录(大项目建议填), 例如 "internal/services"
+  scope        只在该目录内查找入口并追踪调用关系(大项目建议填), 例如 "internal/services"
   direction    both|forward|backward(默认 both)
   mode         brief|standard|deep(默认 brief)
   max_nodes    输出节点上限(默认 40)
@@ -473,13 +473,16 @@ func pickCallers(items []services.CallerInfo, limit int) []services.CallerInfo {
 	return out
 }
 
-func buildFlowSnapshot(ai *services.ASTIndexer, projectRoot string, node *services.Node, direction string) (*flowTraceSnapshot, error) {
+// buildFlowSnapshot 为入口节点构建上下游快照。
+// 追踪时带上"文件:符号"提示，保证分析的就是这里定位到的符号（同名符号不会串）；
+// scope 非空时只在落在该目录内的子图上追踪。
+func buildFlowSnapshot(ai *services.ASTIndexer, projectRoot string, node *services.Node, direction, scope string) (*flowTraceSnapshot, error) {
 	if node == nil {
 		return nil, fmt.Errorf("入口符号为空")
 	}
-	query := node.QualifiedName
-	if query == "" {
-		query = node.Name
+	query := node.Name
+	if rel, err := filepath.Rel(projectRoot, node.FilePath); err == nil {
+		query = filepath.ToSlash(rel) + ":" + node.Name
 	}
 
 	s := &flowTraceSnapshot{Node: node, Direction: direction, NodeKind: flowNodeKind(node.NodeType)}
@@ -487,14 +490,14 @@ func buildFlowSnapshot(ai *services.ASTIndexer, projectRoot string, node *servic
 	needBackward := direction == "backward" || direction == "both"
 
 	if needForward {
-		forward, err := ai.Analyze(projectRoot, query, "forward")
+		forward, err := ai.Analyze(projectRoot, query, "forward", scope)
 		if err != nil {
 			return nil, err
 		}
 		s.Forward = forward
 	}
 	if needBackward {
-		backward, err := ai.Analyze(projectRoot, query, "backward")
+		backward, err := ai.Analyze(projectRoot, query, "backward", scope)
 		if err != nil {
 			return nil, err
 		}
@@ -566,14 +569,13 @@ func buildFlowSnapshot(ai *services.ASTIndexer, projectRoot string, node *servic
 func wrapFlowTrace(sm *SessionManager, ai *services.ASTIndexer) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		_ = ctx
-		sm.ensureFresh()
+		blocked, warmupWarning := requireIndexReady(sm, ai)
+		if blocked != nil {
+			return blocked, nil
+		}
 		var args FlowTraceArgs
 		if err := request.BindArguments(&args); err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("参数错误: %v", err)), nil
-		}
-
-		if sm.ProjectRoot == "" {
-			return mcp.NewToolResultError("项目未初始化，请先执行 initialize_project"), nil
 		}
 
 		// parseFlowTraceTarget auto-detects: pure symbol, file path, or path:symbol
@@ -595,6 +597,9 @@ func wrapFlowTrace(sm *SessionManager, ai *services.ASTIndexer) server.ToolHandl
 			filePath, err = normalizeProjectRelativePath(sm.ProjectRoot, parsedFile, "file_path")
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
+			}
+			if scope != "" && !services.PathWithinScope(sm.ProjectRoot, filePath, scope) {
+				return mcp.NewToolResultError(fmt.Sprintf("❌ 文件 `%s` 不在 scope `%s` 内。", filePath, scope)), nil
 			}
 		}
 
@@ -618,13 +623,8 @@ func wrapFlowTrace(sm *SessionManager, ai *services.ASTIndexer) server.ToolHandl
 
 		var snapshots []*flowTraceSnapshot
 		allSnapshots := 0
-		var warmupWarning string
 
 		if strings.TrimSpace(parsedSymbol) != "" {
-			if err := warmIndexForPath(ai, sm.ProjectRoot, scope); err != nil {
-				warmupWarning = fmt.Sprintf("⚠️ 索引预热失败，以下结果可能基于旧索引：%v", err)
-			}
-
 			searchResult, err := ai.SearchSymbolWithScope(sm.ProjectRoot, parsedSymbol, scope)
 			if err != nil {
 				return mcp.NewToolResultError(fmt.Sprintf("symbol 定位失败: %v", err)), nil
@@ -632,7 +632,11 @@ func wrapFlowTrace(sm *SessionManager, ai *services.ASTIndexer) server.ToolHandl
 			if searchResult == nil || searchResult.FoundSymbol == nil {
 				// 构造友好的错误提示
 				var errMsg strings.Builder
-				errMsg.WriteString(fmt.Sprintf("❌ 未找到符号: `%s`\n\n", parsedSymbol))
+				if scope != "" {
+					errMsg.WriteString(fmt.Sprintf("❌ 未在 scope `%s` 内找到符号: `%s`\n\n", scope, parsedSymbol))
+				} else {
+					errMsg.WriteString(fmt.Sprintf("❌ 未找到符号: `%s`\n\n", parsedSymbol))
+				}
 
 				// 如果有候选，列出 top 5
 				if searchResult != nil && len(searchResult.Candidates) > 0 {
@@ -661,16 +665,13 @@ func wrapFlowTrace(sm *SessionManager, ai *services.ASTIndexer) server.ToolHandl
 
 				return mcp.NewToolResultError(errMsg.String()), nil
 			}
-			snap, err := buildFlowSnapshot(ai, sm.ProjectRoot, searchResult.FoundSymbol, direction)
+			snap, err := buildFlowSnapshot(ai, sm.ProjectRoot, searchResult.FoundSymbol, direction, scope)
 			if err != nil {
 				return mcp.NewToolResultError(fmt.Sprintf("flow_trace 失败: %v", err)), nil
 			}
 			snapshots = append(snapshots, snap)
 		} else {
 			// file mode
-			if err := warmIndexForPath(ai, sm.ProjectRoot, filePath); err != nil {
-				warmupWarning = fmt.Sprintf("⚠️ 索引预热失败，以下结果可能基于旧索引：%v", err)
-			}
 			mapResult, err := ai.MapProjectWithScope(sm.ProjectRoot, "symbols", filePath)
 			if err != nil {
 				return mcp.NewToolResultError(fmt.Sprintf("文件符号提取失败: %v", err)), nil
@@ -723,7 +724,7 @@ func wrapFlowTrace(sm *SessionManager, ai *services.ASTIndexer) server.ToolHandl
 			for i := 0; i < candidateLimit; i++ {
 				n := nodes[i]
 				node := n
-				snap, err := buildFlowSnapshot(ai, sm.ProjectRoot, &node, direction)
+				snap, err := buildFlowSnapshot(ai, sm.ProjectRoot, &node, direction, scope)
 				if err == nil {
 					snapshots = append(snapshots, snap)
 				}
@@ -911,10 +912,9 @@ func wrapImpact(sm *SessionManager, ai *services.ASTIndexer) server.ToolHandlerF
 			return mcp.NewToolResultError(fmt.Sprintf("参数格式错误: %v", err)), nil
 		}
 
-		if sm.ProjectRoot == "" {
-			return mcp.NewToolResultError("项目尚未初始化，请先执行 initialize_project。"), nil
+		if blocked, _ := requireIndexReady(sm, ai); blocked != nil {
+			return blocked, nil
 		}
-		sm.ensureFresh()
 
 		// 默认方向
 		if args.Direction == "" {
@@ -929,7 +929,7 @@ func wrapImpact(sm *SessionManager, ai *services.ASTIndexer) server.ToolHandlerF
 		}
 
 		// 1. AST 静态分析 (硬调用)
-		astResult, err := ai.Analyze(sm.ProjectRoot, effectiveQuery, args.Direction)
+		astResult, err := ai.Analyze(sm.ProjectRoot, effectiveQuery, args.Direction, "")
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("AST 分析失败: %v", err)), nil
 		}
@@ -996,8 +996,9 @@ func wrapProjectMap(sm *SessionManager, ai *services.ASTIndexer) server.ToolHand
 			return mcp.NewToolResultError(fmt.Sprintf("参数错误: %v", err)), nil
 		}
 
-		if sm.ProjectRoot == "" {
-			return mcp.NewToolResultError("项目未初始化，请先执行 initialize_project"), nil
+		blocked, warmupWarning := requireIndexReady(sm, ai)
+		if blocked != nil {
+			return blocked, nil
 		}
 
 		scope, err := normalizeProjectRelativePath(sm.ProjectRoot, args.Scope, "scope")
@@ -1076,12 +1077,6 @@ func wrapProjectMap(sm *SessionManager, ai *services.ASTIndexer) server.ToolHand
 			}
 
 			return mcp.NewToolResultText(content), nil
-		}
-
-		// symbols 视图：优先按范围补录（热点目录），否则按新鲜度检查全量索引
-		var warmupWarning string
-		if err := warmIndexForPath(ai, sm.ProjectRoot, scope); err != nil {
-			warmupWarning = fmt.Sprintf("⚠️ 索引预热失败，以下地图可能基于旧索引：%v", err)
 		}
 
 		// 调用 AST 服务生成数据

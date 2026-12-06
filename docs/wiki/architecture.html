@@ -211,7 +211,7 @@
         <div class="pulse-dot"></div>
         <h1>MPM-Coding Architecture</h1>
       </div>
-      <p class="subtitle">确定性代码智能 · 工程记忆系统 · 自主任务引擎</p>
+      <p class="subtitle">确定性代码智能 · 工程记忆系统 · 阻塞续接系统</p>
     </div>
     <button id="theme-btn" onclick="toggleTheme()">Light</button>
   </div>
@@ -223,10 +223,10 @@
           <polygon points="0 0,8 3,0 6" fill="#0ea5e9"/></marker>
         <marker id="a-em" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
           <polygon points="0 0,8 3,0 6" fill="#10b981"/></marker>
-        <marker id="a-vi" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
-          <polygon points="0 0,8 3,0 6" fill="#8b5cf6"/></marker>
         <marker id="a-sl" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
           <polygon points="0 0,8 3,0 6" fill="#555555"/></marker>
+        <marker id="a-vi" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+          <polygon points="0 0,8 3,0 6" fill="#8b5cf6"/></marker>
 
         <linearGradient id="g-cyan" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0.08"/>
@@ -246,12 +246,6 @@
       <line x1="640" y1="74" x2="220" y2="118" stroke="#0ea5e9" stroke-width="1" marker-end="url(#a-cy)"/>
       <line x1="640" y1="74" x2="640" y2="118" stroke="#10b981" stroke-width="1" marker-end="url(#a-em)"/>
       <line x1="640" y1="74" x2="1060" y2="118" stroke="#8b5cf6" stroke-width="1" marker-end="url(#a-vi)"/>
-
-      <!-- 柱间连接 -->
-      <line x1="825" y1="290" x2="870" y2="290" stroke="#555555" stroke-width="0.8" stroke-dasharray="3,3" marker-end="url(#a-sl)"/>
-      <text x="847" y="283" fill="#666666" font-family="Inter,sans-serif" font-size="11" text-anchor="middle">事件</text>
-      <path d="M870,390 Q845,370 825,350" fill="none" stroke="#555555" stroke-width="0.8" stroke-dasharray="3,3" marker-end="url(#a-sl)"/>
-      <text x="852" y="380" fill="#666666" font-family="Inter,sans-serif" font-size="11" text-anchor="middle">召回</text>
 
       <!-- ============ 客户端 ============ -->
       <rect x="410" y="10" width="460" height="64" rx="8" fill="rgba(255,255,255,0.05)" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>
@@ -321,7 +315,7 @@
       <!-- MemoryLayer -->
       <rect x="479" y="292" width="322" height="90" rx="8" fill="rgba(255,255,255,0.03)" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>
       <text x="640" y="318" fill="#ffffff" font-family="Inter,sans-serif" font-size="16" font-weight="600" text-anchor="middle" letter-spacing="-0.02em">MemoryLayer 记忆核心</text>
-      <text x="640" y="342" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" text-anchor="middle" letter-spacing="-0.01em">memo · task · fact · state · hook 增删改查</text>
+      <text x="640" y="342" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" text-anchor="middle" letter-spacing="-0.01em">memo · fact · state · hook 增删改查</text>
       <text x="640" y="366" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" text-anchor="middle" letter-spacing="-0.01em">SQLite + 文件归档 双存储引擎</text>
 
       <line x1="640" y1="382" x2="640" y2="398" stroke="#10b981" stroke-width="1" marker-end="url(#a-em)"/>
@@ -348,48 +342,48 @@
       <text x="640" y="699" fill="#10b981" font-family="Inter,sans-serif" font-size="16" font-weight="700" text-anchor="middle" letter-spacing="-0.02em">永不忘项目</text>
 
       <!-- ============================================================ -->
-      <!-- 柱 3 — 自主任务引擎 (Violet)  center=1060  box x=899 w=322  -->
+      <!-- 柱 3 — 阻塞续接系统 (Violet)  center=1060  box x=899 w=322  -->
       <!-- ============================================================ -->
       <rect x="875" y="120" width="370" height="640" rx="10" fill="url(#g-violet)" stroke="#8b5cf6" stroke-width="1" stroke-dasharray="6,4"/>
-      <text x="1060" y="150" fill="#8b5cf6" font-family="Inter,sans-serif" font-size="17" font-weight="700" text-anchor="middle" letter-spacing="-0.02em">自主任务引擎</text>
+      <text x="1060" y="150" fill="#8b5cf6" font-family="Inter,sans-serif" font-size="17" font-weight="700" text-anchor="middle" letter-spacing="-0.02em">阻塞续接系统</text>
 
-      <!-- task_chain V3 -->
-      <rect x="899" y="172" width="322" height="66" rx="8" fill="rgba(255,255,255,0.03)" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>
-      <text x="1060" y="198" fill="#ffffff" font-family="Inter,sans-serif" font-size="16" font-weight="600" text-anchor="middle" letter-spacing="-0.02em">task_chain V3</text>
-      <text x="1060" y="222" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" text-anchor="middle" letter-spacing="-0.01em">9 种操作 · JSON-RPC 接口</text>
+      <!-- 阻塞钩子工具 -->
+      <rect x="899" y="172" width="322" height="100" rx="8" fill="rgba(255,255,255,0.03)" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>
+      <text x="1060" y="198" fill="#ffffff" font-family="Inter,sans-serif" font-size="16" font-weight="600" text-anchor="middle" letter-spacing="-0.02em">阻塞钩子工具</text>
+      <text x="1060" y="226" text-anchor="middle" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em"><tspan fill="#8b5cf6" font-family="JetBrains Mono,monospace">system_hook</tspan>  缺信息 · 待确认 · 无法继续时挂起</text>
+      <text x="1060" y="254" text-anchor="middle" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em"><tspan fill="#8b5cf6" font-family="JetBrains Mono,monospace">mode</tspan>  create · list · release</text>
 
-      <line x1="1060" y1="238" x2="1060" y2="254" stroke="#8b5cf6" stroke-width="1" marker-end="url(#a-vi)"/>
+      <line x1="1060" y1="272" x2="1060" y2="288" stroke="#8b5cf6" stroke-width="1" marker-end="url(#a-vi)"/>
 
-      <!-- 状态机 -->
-      <rect x="899" y="258" width="322" height="110" rx="8" fill="rgba(255,255,255,0.03)" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>
-      <text x="1060" y="284" fill="#ffffff" font-family="Inter,sans-serif" font-size="16" font-weight="600" text-anchor="middle" letter-spacing="-0.02em">状态机引擎</text>
-      <text x="1060" y="312" text-anchor="middle" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em"><tspan fill="#8b5cf6" font-family="JetBrains Mono,monospace">Phase:</tspan>  execute · gate · loop</text>
-      <text x="1060" y="340" text-anchor="middle" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em"><tspan fill="#8b5cf6" font-family="JetBrains Mono,monospace">Status:</tspan>  pending → active → passed/failed</text>
-      <text x="1060" y="362" text-anchor="middle" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="12" letter-spacing="-0.01em"><tspan fill="#8b5cf6" font-family="JetBrains Mono,monospace">Gate:</tspan>  通过→下一阶段 | 失败→重试</text>
+      <!-- 钩子生命周期 -->
+      <rect x="899" y="292" width="322" height="90" rx="8" fill="rgba(255,255,255,0.03)" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>
+      <text x="1060" y="318" fill="#ffffff" font-family="Inter,sans-serif" font-size="16" font-weight="600" text-anchor="middle" letter-spacing="-0.02em">钩子生命周期</text>
+      <text x="1060" y="342" text-anchor="middle" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em"><tspan fill="#8b5cf6" font-family="JetBrains Mono,monospace">open</tspan> 挂起中  →  <tspan fill="#8b5cf6" font-family="JetBrains Mono,monospace">closed</tspan> 已释放</text>
+      <text x="1060" y="366" text-anchor="middle" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em">优先级 · 标签 · 过期时间</text>
 
-      <line x1="1060" y1="368" x2="1060" y2="384" stroke="#8b5cf6" stroke-width="1" marker-end="url(#a-vi)"/>
+      <line x1="1060" y1="382" x2="1060" y2="398" stroke="#8b5cf6" stroke-width="1" marker-end="url(#a-vi)"/>
 
-      <!-- 协议模板 -->
-      <rect x="899" y="388" width="322" height="110" rx="8" fill="rgba(255,255,255,0.03)" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>
-      <text x="1060" y="414" fill="#ffffff" font-family="Inter,sans-serif" font-size="16" font-weight="600" text-anchor="middle" letter-spacing="-0.02em">协议模板</text>
-      <text x="1060" y="442" text-anchor="middle" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em"><tspan fill="#8b5cf6" font-family="JetBrains Mono,monospace">linear</tspan>  线性顺序执行</text>
-      <text x="1060" y="470" text-anchor="middle" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em"><tspan fill="#8b5cf6" font-family="JetBrains Mono,monospace">develop</tspan>  开发流程</text>
-      <text x="1060" y="498" text-anchor="middle" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em"><tspan fill="#8b5cf6" font-family="JetBrains Mono,monospace">debug</tspan>  排查流程</text>
+      <!-- 续接流程 -->
+      <rect x="899" y="402" width="322" height="100" rx="8" fill="rgba(255,255,255,0.03)" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>
+      <text x="1060" y="428" fill="#ffffff" font-family="Inter,sans-serif" font-size="16" font-weight="600" text-anchor="middle" letter-spacing="-0.02em">续接流程</text>
+      <text x="919" y="452" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em"><tspan fill="#8b5cf6" font-family="JetBrains Mono,monospace">create</tspan>  阻塞时挂起，写清在等什么</text>
+      <text x="919" y="473" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em"><tspan fill="#8b5cf6" font-family="JetBrains Mono,monospace">list</tspan>  按状态列出钩子，标出已过期</text>
+      <text x="919" y="494" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em"><tspan fill="#8b5cf6" font-family="JetBrains Mono,monospace">release</tspan>  条件满足后释放，记录结果摘要</text>
 
-      <line x1="1060" y1="498" x2="1060" y2="514" stroke="#8b5cf6" stroke-width="1" marker-end="url(#a-vi)"/>
+      <line x1="1060" y1="502" x2="1060" y2="518" stroke="#8b5cf6" stroke-width="1" marker-end="url(#a-vi)"/>
 
-      <!-- 动态调向 -->
-      <rect x="899" y="518" width="322" height="106" rx="8" fill="rgba(255,255,255,0.03)" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>
-      <text x="1060" y="544" fill="#ffffff" font-family="Inter,sans-serif" font-size="16" font-weight="600" text-anchor="middle" letter-spacing="-0.02em">动态调向</text>
-      <text x="919" y="572" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em">• update 运行中修改任务目标</text>
-      <text x="919" y="598" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em">• system_hook 阻塞挂起/释放</text>
-      <text x="919" y="624" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em">• resume 跨会话断点续传</text>
+      <!-- 设计取舍 -->
+      <rect x="899" y="522" width="322" height="106" rx="8" fill="rgba(255,255,255,0.03)" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>
+      <text x="1060" y="548" fill="#ffffff" font-family="Inter,sans-serif" font-size="16" font-weight="600" text-anchor="middle" letter-spacing="-0.02em">设计取舍</text>
+      <text x="919" y="574" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em">• 轻量：只挂起阻塞点，不做任务编排</text>
+      <text x="919" y="598" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em">• 持久：落 SQLite，重启后仍可列出</text>
+      <text x="919" y="622" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13" letter-spacing="-0.01em">• 可观测：写库响应回显目标库路径</text>
 
-      <line x1="1060" y1="624" x2="1060" y2="668" stroke="#8b5cf6" stroke-width="1" marker-end="url(#a-vi)"/>
+      <line x1="1060" y1="628" x2="1060" y2="668" stroke="#8b5cf6" stroke-width="1" marker-end="url(#a-vi)"/>
 
       <!-- 徽章 pill -->
       <rect x="950" y="672" width="220" height="42" rx="21" fill="rgba(139,92,246,0.1)" stroke="#8b5cf6" stroke-width="1.5"/>
-      <text x="1060" y="699" fill="#8b5cf6" font-family="Inter,sans-serif" font-size="16" font-weight="700" text-anchor="middle" letter-spacing="-0.02em">自主迭代</text>
+      <text x="1060" y="699" fill="#8b5cf6" font-family="Inter,sans-serif" font-size="16" font-weight="700" text-anchor="middle" letter-spacing="-0.02em">不丢进度</text>
 
       <!-- ============================================================ -->
       <!-- 支撑工具栏                                                    -->
@@ -411,16 +405,15 @@
       <!-- 柱→存储 箭头 -->
       <line x1="220" y1="760" x2="220" y2="842" stroke="#555555" stroke-width="0.8" stroke-dasharray="3,3" marker-end="url(#a-sl)"/>
       <line x1="640" y1="760" x2="640" y2="842" stroke="#555555" stroke-width="0.8" stroke-dasharray="3,3" marker-end="url(#a-sl)"/>
-      <line x1="1060" y1="760" x2="1060" y2="842" stroke="#555555" stroke-width="0.8" stroke-dasharray="3,3" marker-end="url(#a-sl)"/>
 
       <!-- 图例 -->
       <text x="65" y="922" fill="#ffffff" font-family="Inter,sans-serif" font-size="13" font-weight="600" letter-spacing="-0.01em">图例</text>
       <rect x="65" y="932" width="16" height="10" rx="3" fill="rgba(14,165,233,0.12)" stroke="#0ea5e9" stroke-width="0.8"/>
-      <text x="87" y="941" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="12">代码认知</text>
+      <text x="87" y="941" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13">代码认知</text>
       <rect x="220" y="932" width="16" height="10" rx="3" fill="rgba(16,185,129,0.12)" stroke="#10b981" stroke-width="0.8"/>
-      <text x="242" y="941" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="12">记忆系统</text>
+      <text x="242" y="941" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13">记忆系统</text>
       <rect x="375" y="932" width="16" height="10" rx="3" fill="rgba(139,92,246,0.12)" stroke="#8b5cf6" stroke-width="0.8"/>
-      <text x="397" y="941" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="12">任务引擎</text>
+      <text x="397" y="941" fill="#a0a0a0" font-family="Inter,sans-serif" font-size="13">阻塞续接</text>
 
     </svg>
   </div>
@@ -458,15 +451,14 @@
     <div class="card">
       <div class="card-header">
         <div class="card-dot violet"></div>
-        <h3>Task Chain V3 协议</h3>
+        <h3>阻塞续接</h3>
       </div>
       <ul>
-        <li>• 3 种阶段类型：execute · gate (通过/失败) · loop (子任务)</li>
-        <li>• 4 种内置协议：linear · develop · debug · refactor</li>
-        <li>• 9 种操作：init/start/complete/spawn/complete_sub/finish/status/resume/update</li>
-        <li>• Gate 门控验证：通过 → 下一阶段 | 失败 → 重试/回退</li>
-        <li>• update 模式：运行中动态修改任务目标和阶段</li>
-        <li>• 跨会话断点续传，状态持久化于 SQLite</li>
+        <li>• system_hook：被阻塞时挂起当前进度，条件满足后再继续</li>
+        <li>• 三种模式 create / list / release，释放时记录结果摘要</li>
+        <li>• 优先级、标签、过期时间；列表标出已过期的钩子</li>
+        <li>• 钩子落 SQLite pending_hooks 表，跨会话仍可列出</li>
+        <li>• 写库响应回显目标库路径，误绑定一次暴露</li>
       </ul>
     </div>
   </div>

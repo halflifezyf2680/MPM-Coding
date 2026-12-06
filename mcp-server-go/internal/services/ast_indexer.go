@@ -1,9 +1,11 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mcp-server-go/internal/core"
 	"os"
@@ -139,15 +141,8 @@ type ASTIndexer struct {
 const defaultIndexFreshness = 5 * time.Minute
 const defaultIndexCommandTimeout = 30 * time.Minute
 
-// NewASTIndexer 创建 AST 索引器
+// NewASTIndexer 创建 AST 索引器（索引器可执行文件按可执行文件同目录、bin 目录、相对路径依次查找）
 func NewASTIndexer() *ASTIndexer {
-	newIndexer := func(path string) *ASTIndexer {
-		return &ASTIndexer{
-			BinaryPath:  path,
-			lastIndexAt: make(map[string]time.Time),
-		}
-	}
-
 	exeName := "ast_indexer.exe"
 	if runtime.GOOS != "windows" {
 		exeName = "ast_indexer"
@@ -160,12 +155,12 @@ func NewASTIndexer() *ASTIndexer {
 		// 尝试在同级 bin 目录查找
 		binPath := filepath.Join(execDir, "bin", exeName)
 		if fileExists(binPath) {
-			return newIndexer(binPath)
+			return NewASTIndexerAt(binPath)
 		}
 		// 尝试同级目录
 		sameDirPath := filepath.Join(execDir, exeName)
 		if fileExists(sameDirPath) {
-			return newIndexer(sameDirPath)
+			return NewASTIndexerAt(sameDirPath)
 		}
 	}
 
@@ -178,11 +173,26 @@ func NewASTIndexer() *ASTIndexer {
 	for _, p := range paths {
 		abs, _ := filepath.Abs(p)
 		if fileExists(abs) {
-			return newIndexer(abs)
+			return NewASTIndexerAt(abs)
 		}
 	}
 
-	return newIndexer(exeName)
+	return NewASTIndexerAt(exeName)
+}
+
+// NewASTIndexerAt 按显式路径创建 AST 索引器（测试与自定义部署布局用）。
+// 索引器总是以项目根为工作目录启动，带目录的相对路径会相对项目根解析而找不到，所以一律转成绝对路径；
+// 裸可执行名保持原样，交给 PATH 查找。
+func NewASTIndexerAt(binaryPath string) *ASTIndexer {
+	if filepath.Base(binaryPath) != binaryPath {
+		if abs, err := filepath.Abs(binaryPath); err == nil {
+			binaryPath = abs
+		}
+	}
+	return &ASTIndexer{
+		BinaryPath:  binaryPath,
+		lastIndexAt: make(map[string]time.Time),
+	}
 }
 
 func normalizeProjectRoot(projectRoot string) string {
@@ -205,6 +215,20 @@ func getIndexCommandTimeout() time.Duration {
 	return time.Duration(sec) * time.Second
 }
 
+// ErrIndexNotInitialized 表示当前项目还没有可用的索引库。
+// 调用方必须拦截并提示显式 initialize_project，不得在工具内部静默重建。
+var ErrIndexNotInitialized = errors.New("当前项目尚未建立索引")
+
+// HasUsableIndex 判断项目是否已有可用索引库（文件存在、files 表存在且有记录）。
+func HasUsableIndex(projectRoot string) bool {
+	return hasUsableIndex(getDBPath(projectRoot))
+}
+
+// IndexDBPath 返回项目索引库文件路径（供拦截提示回显）。
+func IndexDBPath(projectRoot string) string {
+	return getDBPath(projectRoot)
+}
+
 func (ai *ASTIndexer) markIndexFresh(projectRoot string) {
 	root := normalizeProjectRoot(projectRoot)
 	ai.indexMu.Lock()
@@ -212,7 +236,14 @@ func (ai *ASTIndexer) markIndexFresh(projectRoot string) {
 	ai.indexMu.Unlock()
 }
 
+// shouldSkipIndex 判断全量索引是否仍在新鲜度窗口内。
+// 索引库不存在时永不跳过：必须先确认库在，再看时间戳，
+// 否则刚被删掉的库会被内存里“最近索引过”的记录掩盖。
 func (ai *ASTIndexer) shouldSkipIndex(projectRoot string, maxAge time.Duration) bool {
+	if !hasUsableIndex(getDBPath(projectRoot)) {
+		return false
+	}
+
 	root := normalizeProjectRoot(projectRoot)
 
 	ai.indexMu.Lock()
@@ -230,17 +261,17 @@ func (ai *ASTIndexer) shouldSkipIndex(projectRoot string, maxAge time.Duration) 
 		return false
 	}
 
-	if !hasUsableIndex(getDBPath(root)) {
-		return false
-	}
-
 	ai.indexMu.Lock()
 	ai.lastIndexAt[root] = time.Now()
 	ai.indexMu.Unlock()
 	return true
 }
 
+// EnsureFreshIndex 确保全量索引在新鲜度窗口内；索引库不存在时返回 ErrIndexNotInitialized，由调用方拦截。
 func (ai *ASTIndexer) EnsureFreshIndex(projectRoot string) (*IndexResult, error) {
+	if !hasUsableIndex(getDBPath(projectRoot)) {
+		return nil, ErrIndexNotInitialized
+	}
 	if ai.shouldSkipIndex(projectRoot, defaultIndexFreshness) {
 		return &IndexResult{Status: "cached"}, nil
 	}
@@ -692,8 +723,85 @@ func (ai *ASTIndexer) SearchSymbol(projectRoot string, query string) (*QueryResu
 	return ai.SearchSymbolWithScope(projectRoot, query, "")
 }
 
-// SearchSymbolWithScope 带范围的符号搜索
+// SearchSymbolWithScope 搜索符号，并把结果裁剪到 scope 内。
+// scope 是结果过滤条件（项目内相对目录或文件）：只返回落在其中的符号和调用者，按路径段边界匹配。
+// 最佳匹配落在 scope 外时，改用 scope 内的同名符号，并按行号重新定位以取到它的调用者。
 func (ai *ASTIndexer) SearchSymbolWithScope(projectRoot string, query string, scope string) (*QueryResult, error) {
+	result, err := ai.runQuery(projectRoot, func(args *[]string) {
+		*args = append(*args, "--query", query)
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		return result, nil
+	}
+
+	var inScope []CandidateMatch
+	for _, c := range result.Candidates {
+		if PathWithinScope(projectRoot, c.Node.FilePath, scope) {
+			inScope = append(inScope, c)
+		}
+	}
+	result.Candidates = inScope
+
+	if result.FoundSymbol != nil && !PathWithinScope(projectRoot, result.FoundSymbol.FilePath, scope) {
+		// 只提升与原匹配同名的候选（如同名函数在另一个包里的定义）；
+		// 模糊候选不提升，否则找一个 scope 外的符号会悄悄返回另一个不相干的符号。
+		origName, origType := result.FoundSymbol.Name, result.MatchType
+		result.FoundSymbol = nil
+		result.RelatedNodes = nil
+		result.MatchType = ""
+		for _, c := range inScope {
+			if c.Node.Name != origName {
+				continue
+			}
+			// 调用者信息只有原始最佳匹配才有，需对新目标按行号重新定位
+			relocated, err := ai.searchSymbolAtLine(projectRoot, c.Node.FilePath, c.Node.LineStart)
+			if err != nil {
+				return nil, err
+			}
+			result.FoundSymbol = relocated.FoundSymbol
+			result.RelatedNodes = relocated.RelatedNodes
+			result.MatchType = origType
+			break
+		}
+	}
+
+	var related []CallerInfo
+	for _, c := range result.RelatedNodes {
+		if PathWithinScope(projectRoot, c.Node.FilePath, scope) {
+			related = append(related, c)
+		}
+	}
+	result.RelatedNodes = related
+
+	return result, nil
+}
+
+// PathWithinScope 判断文件是否落在 scope（项目内相对目录或文件）内，与索引器的判定一致：
+// 等于 scope，或以 scope + "/" 开头（按路径段边界，区分大小写）。
+func PathWithinScope(projectRoot, filePath, scope string) bool {
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		return true
+	}
+
+	rel := filepath.ToSlash(filePath)
+	if filepath.IsAbs(filePath) {
+		r, err := filepath.Rel(projectRoot, filePath)
+		if err != nil {
+			return false
+		}
+		rel = filepath.ToSlash(r)
+	}
+	return rel == scope || strings.HasPrefix(rel, scope+"/")
+}
+
+// runQuery 执行索引器的 query 模式并解析结果；extra 追加本次调用专属的参数。
+func (ai *ASTIndexer) runQuery(projectRoot string, extra func(args *[]string)) (*QueryResult, error) {
 	dbPath := getDBPath(projectRoot)
 	outputPath := getOutputPath(projectRoot, "query")
 	defer os.Remove(outputPath)
@@ -706,11 +814,8 @@ func (ai *ASTIndexer) SearchSymbolWithScope(projectRoot string, query string, sc
 		"--project", projectRoot,
 		"--db", dbPath,
 		"--output", outputPath,
-		"--query", query,
 	}
-	if scope != "" {
-		args = append(args, "--scope", scope)
-	}
+	extra(&args)
 
 	cmd := exec.Command(ai.BinaryPath, args...)
 	cmd.Dir = projectRoot
@@ -731,6 +836,20 @@ func (ai *ASTIndexer) SearchSymbolWithScope(projectRoot string, query string, sc
 	}
 
 	return &result, nil
+}
+
+// searchSymbolAtLine 按文件与行号定位所属符号，并取它的直接调用者。
+func (ai *ASTIndexer) searchSymbolAtLine(projectRoot, filePath string, line int) (*QueryResult, error) {
+	// 索引库里存的是项目内相对路径，file 参数必须转成相对路径才能匹配
+	rel := filepath.ToSlash(filePath)
+	if filepath.IsAbs(filePath) {
+		if r, err := filepath.Rel(projectRoot, filePath); err == nil {
+			rel = filepath.ToSlash(r)
+		}
+	}
+	return ai.runQuery(projectRoot, func(args *[]string) {
+		*args = append(*args, "--file", rel, "--line", strconv.Itoa(line))
+	})
 }
 
 // GetSymbolAtLine 获取指定文件行号处的符号信息 (--mode query --file --line)
@@ -782,11 +901,11 @@ func (ai *ASTIndexer) GetSymbolAtLine(projectRoot string, filePath string, line 
 	return result.FoundSymbol, nil
 }
 
-// Analyze 执行影响分析 (--mode analyze)
-func (ai *ASTIndexer) Analyze(projectRoot string, symbol string, direction string) (*ImpactResult, error) {
+// Analyze 执行影响分析 (--mode analyze)。scope 非空时只在落在该范围内的子图上追踪。
+func (ai *ASTIndexer) Analyze(projectRoot string, symbol string, direction string, scope string) (*ImpactResult, error) {
 	// 先确保索引是最新的
 	if _, err := ai.EnsureFreshIndex(projectRoot); err != nil {
-		fmt.Fprintf(os.Stderr, "[Analyze] 索引刷新失败，尝试使用现有索引: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[Analyze] 索引刷新失败，尝试使用现有数据库: %v\n", err)
 	}
 
 	dbPath := getDBPath(projectRoot)
@@ -806,12 +925,18 @@ func (ai *ASTIndexer) Analyze(projectRoot string, symbol string, direction strin
 	if direction != "" {
 		args = append(args, "--direction", direction)
 	}
+	if scope = strings.TrimSpace(scope); scope != "" {
+		args = append(args, "--scope", scope)
+	}
 
 	cmd := exec.Command(ai.BinaryPath, args...)
 	cmd.Dir = projectRoot
+	// 索引器的失败原因只写在 stderr；不带出来的话调用方只看得到 exit status 1。
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("影响分析执行失败: %v", err)
+		return nil, fmt.Errorf("影响分析执行失败: %v: %s", err, strings.TrimSpace(stderr.String()))
 	}
 
 	// 读取输出文件
@@ -876,7 +1001,7 @@ func (ai *ASTIndexer) EnsureLanguages(projectRoot string) error {
 	return nil
 }
 
-func buildIndexArgs(projectRoot, dbPath, outputPath, ignoreDirs, extensions, scope string, useExtensions bool, forceFull bool) []string {
+func buildIndexArgs(projectRoot, dbPath, outputPath, ignoreDirs, extensions string, useExtensions bool, forceFull bool) []string {
 	args := []string{
 		"--mode", "index",
 		"--project", projectRoot,
@@ -885,9 +1010,6 @@ func buildIndexArgs(projectRoot, dbPath, outputPath, ignoreDirs, extensions, sco
 	}
 	if forceFull {
 		args = append(args, "--force-full")
-	}
-	if scope != "" {
-		args = append(args, "--scope", scope)
 	}
 	if ignoreDirs != "" {
 		args = append(args, "--ignore-dirs", ignoreDirs)
@@ -898,17 +1020,17 @@ func buildIndexArgs(projectRoot, dbPath, outputPath, ignoreDirs, extensions, sco
 	return args
 }
 
-// Index 刷新索引 (--mode index)
+// Index 增量刷新索引 (--mode index)：只重新解析内容有变化的文件
 func (ai *ASTIndexer) Index(projectRoot string) (*IndexResult, error) {
-	return ai.indexWithOptions(projectRoot, "", false)
+	return ai.indexWithOptions(projectRoot, false)
 }
 
-// IndexFull 强制全量索引（禁用 bootstrap）
+// IndexFull 全量重建索引 (--force-full)：重新解析全部文件
 func (ai *ASTIndexer) IndexFull(projectRoot string) (*IndexResult, error) {
-	return ai.indexWithOptions(projectRoot, "", true)
+	return ai.indexWithOptions(projectRoot, true)
 }
 
-func (ai *ASTIndexer) indexWithOptions(projectRoot string, scope string, forceFull bool) (*IndexResult, error) {
+func (ai *ASTIndexer) indexWithOptions(projectRoot string, forceFull bool) (*IndexResult, error) {
 	dbPath := getDBPath(projectRoot)
 	outputPath := getOutputPath(projectRoot, "index")
 	defer os.Remove(outputPath)
@@ -926,12 +1048,12 @@ func (ai *ASTIndexer) indexWithOptions(projectRoot string, scope string, forceFu
 	extensions, ignoreDirs := detectTechStackAndConfig(projectRoot)
 
 	// 第一阶段：默认全量扫描（不传 --extensions），让 Rust 端按真实文件扩展自适应
-	args := buildIndexArgs(projectRoot, dbPath, outputPath, ignoreDirs, extensions, scope, false, forceFull)
+	args := buildIndexArgs(projectRoot, dbPath, outputPath, ignoreDirs, extensions, false, forceFull)
 	if err := ai.runIndexCommand(projectRoot, args); err != nil {
 		// 第二阶段：仅在全量扫描失败时，退回到扩展白名单模式
 		if extensions != "" {
 			_ = os.Remove(outputPath)
-			retryArgs := buildIndexArgs(projectRoot, dbPath, outputPath, ignoreDirs, extensions, scope, true, forceFull)
+			retryArgs := buildIndexArgs(projectRoot, dbPath, outputPath, ignoreDirs, extensions, true, forceFull)
 			if retryErr := ai.runIndexCommand(projectRoot, retryArgs); retryErr != nil {
 				return nil, fmt.Errorf("索引刷新失败: 全量扫描失败(%v); 扩展模式重试失败(%v)", err, retryErr)
 			}
@@ -958,15 +1080,6 @@ func (ai *ASTIndexer) indexWithOptions(projectRoot string, scope string, forceFu
 
 	ai.markIndexFresh(projectRoot)
 	return &result, nil
-}
-
-// IndexScope 按目录范围增量刷新索引（用于热点补录）
-func (ai *ASTIndexer) IndexScope(projectRoot string, scope string) (*IndexResult, error) {
-	scope = strings.TrimSpace(scope)
-	if scope == "" || scope == "." || scope == "./" {
-		return ai.Index(projectRoot)
-	}
-	return ai.indexWithOptions(projectRoot, scope, false)
 }
 
 // IndexFiles 按指定文件列表增量刷新索引（用于文件监控触发的懒更新）

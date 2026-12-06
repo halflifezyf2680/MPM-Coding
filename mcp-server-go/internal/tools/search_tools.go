@@ -14,7 +14,7 @@ import (
 // SearchArgs 搜索参数
 type SearchArgs struct {
 	Query      string `json:"query" jsonschema:"required,description=搜索关键词"`
-	Scope      string `json:"scope" jsonschema:"description=限定范围"`
+	Scope      string `json:"scope" jsonschema:"description=只返回该目录内的结果（项目内相对路径，留空=整个项目）"`
 	SearchType string `json:"search_type" jsonschema:"default=any,enum=any,enum=function,enum=class,description=符号类型过滤"`
 }
 
@@ -29,7 +29,7 @@ func RegisterSearchTools(s *server.MCPServer, sm *SessionManager, ai *services.A
 
 参数速查：
   query       (必填) 符号名，如 "SessionManager"、"handleRequest"
-  scope       (可选) 限定目录，如 "internal/core"
+  scope       (可选) 只返回该目录内的结果，如 "internal/core"（留空=整个项目）
   search_type (可选) any|function|class（默认 any）
 
 ⚠️ 注意：query 是符号名，不要写自然语言。
@@ -45,39 +45,26 @@ func RegisterSearchTools(s *server.MCPServer, sm *SessionManager, ai *services.A
 }
 
 func wrapSearch(sm *SessionManager, ai *services.ASTIndexer) server.ToolHandlerFunc {
-	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		if sm.ProjectRoot == "" {
-			return mcp.NewToolResultError("项目尚未初始化，请先执行 initialize_project。"), nil
-		}
-			sm.ensureFresh()
+		return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			res, warmupWarning := requireIndexReady(sm, ai)
+			if res != nil {
+				return res, nil
+			}
 
-		var args SearchArgs
-		if err := request.BindArguments(&args); err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("参数格式错误: %v", err)), nil
-		}
+			var args SearchArgs
+			if err := request.BindArguments(&args); err != nil {
+				return mcp.NewToolResultError(fmt.Sprintf("参数格式错误: %v", err)), nil
+			}
 
-		scope, err := normalizeProjectRelativePath(sm.ProjectRoot, args.Scope, "scope")
-		if err != nil {
-			return mcp.NewToolResultError("❌ " + err.Error()), nil
-		}
+			scope, err := normalizeProjectRelativePath(sm.ProjectRoot, args.Scope, "scope")
+			if err != nil {
+				return mcp.NewToolResultError("❌ " + err.Error()), nil
+			}
 
-		var warmupWarning string
-		if err := warmIndexForPath(ai, sm.ProjectRoot, scope); err != nil {
-			warmupWarning = fmt.Sprintf("⚠️ 索引预热失败，以下结果可能基于旧索引：%v\n\n", err)
-		}
-
-		// 1. AST Search (Core Strategy)
+			// 1. AST Search (Core Strategy)；scope 过滤在服务层完成（结果只含该目录内的符号与调用者）
 		astResult, err := ai.SearchSymbolWithScope(sm.ProjectRoot, args.Query, scope)
 		if err != nil {
 			// Log error but continue to grep if possible
-		}
-
-		// 1.1 Scope Filtering (Client-side enforcement)
-		if astResult != nil && astResult.FoundSymbol != nil && scope != "" {
-			path := strings.ReplaceAll(astResult.FoundSymbol.FilePath, "\\", "/")
-			if !strings.Contains(path, scope) {
-				astResult.FoundSymbol = nil
-			}
 		}
 
 		// 1.5 Type Filtering
@@ -118,7 +105,7 @@ func wrapSearch(sm *SessionManager, ai *services.ASTIndexer) server.ToolHandlerF
 		var sb strings.Builder
 		sb.WriteString(fmt.Sprintf("### 关于「%s」的搜索结果\n\n", args.Query))
 		if warmupWarning != "" {
-			sb.WriteString(warmupWarning)
+			sb.WriteString(warmupWarning + "\n\n")
 		}
 
 		// 2. Decide if Grep is needed

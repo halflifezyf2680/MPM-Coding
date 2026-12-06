@@ -65,7 +65,7 @@ struct Args {
     #[arg(short, long)]
     line: Option<usize>,
 
-    /// Scope path filter (for map/index mode)
+    /// Scope path filter (for map/analyze mode)
     #[arg(long)]
     scope: Option<String>,
 
@@ -77,7 +77,7 @@ struct Args {
     #[arg(long, default_value = "backward")]
     direction: String,
 
-    /// Force full parse on huge repositories (disable bootstrap strategy)
+    /// Re-parse every file, skipping the unchanged-file checks (true rebuild)
     #[arg(long, default_value_t = false)]
     force_full: bool,
 
@@ -714,6 +714,11 @@ fn init_db(conn: &Connection) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_calls_callee_id ON calls(callee_id)",
         [],
     )?;
+    // 调用边自愈（relink_calls）按 canonical_id 反查被调符号，依赖此索引
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_symbols_canonical ON symbols(canonical_id)",
+        [],
+    )?;
 
     Ok(())
 }
@@ -764,6 +769,8 @@ fn run_indexer(args: &Args, heartbeat_path: &Path) -> anyhow::Result<()> {
 
     // Optimizations
     conn.execute("PRAGMA synchronous = OFF", [])?;
+    // 收尾的调用边自愈要按符号反查多张表；默认 2MB 页缓存在百万级边的库上会退化成逐边随机读
+    conn.execute("PRAGMA cache_size = -16384", [])?;
     // PRAGMA journal_mode returns the new mode (string), so we must use query_row, not execute
     let _: String = conn
         .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
@@ -774,18 +781,7 @@ fn run_indexer(args: &Args, heartbeat_path: &Path) -> anyhow::Result<()> {
         .unwrap_or(1000);
 
     // 2. Discover Files
-    let scan_root = if let Some(scope) = &args.scope {
-        let normalized = scope.trim().trim_start_matches("./").trim_matches('/');
-        if normalized.is_empty() {
-            PathBuf::from(&args.project)
-        } else {
-            Path::new(&args.project).join(normalized)
-        }
-    } else {
-        PathBuf::from(&args.project)
-    };
-
-    let mut builder = WalkBuilder::new(&scan_root);
+    let mut builder = WalkBuilder::new(&args.project);
     builder.hidden(false); // Process .git ? No, usually we want to ignore .git
     builder.git_ignore(true); // Respect .gitignore
 
@@ -1040,8 +1036,13 @@ fn run_indexer(args: &Args, heartbeat_path: &Path) -> anyhow::Result<()> {
                 rel_path = rel_path[1..].to_string();
             }
 
+            // --force-full 时不跳过：所有文件重新解析（size+mtime 与内容哈希两处跳过同时失效）
             if let Some(old) = db_files_arc.get(&rel_path) {
-                if old.level == "symbol" && old.size == file_size && old.mtime == file_mtime {
+                if !force_full
+                    && old.level == "symbol"
+                    && old.size == file_size
+                    && old.mtime == file_mtime
+                {
                     skipped_counter.fetch_add(1, Ordering::Relaxed);
                     let _ = tx_chan.send(ParseResult {
                         file_path: path_str,
@@ -1090,7 +1091,7 @@ fn run_indexer(args: &Args, heartbeat_path: &Path) -> anyhow::Result<()> {
 
             // Check Skip by hash (handles metadata-only changes)
             if let Some(old) = db_files_arc.get(&rel_path) {
-                if old.hash == new_hash {
+                if !force_full && old.hash == new_hash {
                     skipped_counter.fetch_add(1, Ordering::Relaxed);
                     let _ = tx_chan.send(ParseResult {
                         file_path: path_str,
@@ -1313,31 +1314,12 @@ fn run_indexer(args: &Args, heartbeat_path: &Path) -> anyhow::Result<()> {
     drop(stmt_ins_call);
     tx.commit()?;
 
-    // ========================================================================
-    // 🆕 Phase: Linking calls.callee_id（阶段 B）
-    // 规则：同文件优先；无匹配时保持 NULL
-    // ========================================================================
-    let mut final_tx = conn.transaction()?;
-    {
-        let linked = final_tx.execute(
-            "UPDATE calls
-             SET callee_id = (
-                 SELECT s2.canonical_id
-                 FROM symbols sc
-                 JOIN symbols s2 ON s2.name = calls.callee_name
-                 WHERE sc.symbol_id = calls.caller_id
-                 ORDER BY CASE WHEN s2.file_id = sc.file_id THEN 0 ELSE 1 END, s2.symbol_id ASC
-                 LIMIT 1
-             )
-             WHERE callee_id IS NULL",
-            [],
-        )?;
-        println!("[Linking] Updated {} call edges with callee_id", linked);
-    }
+    let final_tx = conn.transaction()?;
 
     // ========================================================================
     // 🆕 Phase: Clean up deleted files (增量清理阶段)
     // 删除数据库中存在但文件系统中已不存在的文件记录
+    // 必须先于调用边自愈执行：先删文件再重连，否则清理阶段会制造新的悬空边
     // ========================================================================
     {
         let project_path = Path::new(&args.project);
@@ -1367,6 +1349,16 @@ fn run_indexer(args: &Args, heartbeat_path: &Path) -> anyhow::Result<()> {
             );
         }
     }
+
+    // ========================================================================
+    // 🆕 Phase: 调用边自愈（Linking calls.callee_id，阶段 B）
+    // 规则：同语言族内同文件优先，否则 symbol_id 最小；无匹配时保持 NULL
+    // ========================================================================
+    let (dangling, cross_lang, linked) = relink_calls(&final_tx)?;
+    println!(
+        "[Linking] Updated {} call edges with callee_id (invalidated dangling: {}, cross-language: {})",
+        linked, dangling, cross_lang
+    );
 
     final_tx.commit()?;
 
@@ -1403,6 +1395,95 @@ fn run_indexer(args: &Args, heartbeat_path: &Path) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+// ============================================================================
+// 调用边自愈（Call Edge Relinking）
+// ============================================================================
+
+// 语言族 SQL 表达式：files.language 存的是小写扩展名
+// js 系归 'js'，c 系归 'c'，html 系归 'html'，其余扩展名各自成族
+fn lang_family_sql(col: &str) -> String {
+    format!(
+        "CASE WHEN {col} IN ('js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx') THEN 'js'
+         WHEN {col} IN ('c', 'h', 'cpp', 'cc', 'hpp') THEN 'c'
+         WHEN {col} IN ('html', 'htm') THEN 'html'
+         ELSE {col} END"
+    )
+}
+
+// 每次索引收尾执行；必须在清理已删除文件之后调用（先删文件再重连，否则清理阶段会制造新的悬空边）
+// 返回：(悬空而被清空的边数, 跨语言族而被清空的边数, 重新连上的边数)
+fn relink_calls(tx: &rusqlite::Transaction) -> rusqlite::Result<(usize, usize, usize)> {
+    // 步骤 A：被调符号已不存在（改名 / 删除 / 移动）→ 清空 callee_id
+    let dangling = tx.execute(
+        "UPDATE calls SET callee_id = NULL WHERE callee_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM symbols t WHERE t.canonical_id = calls.callee_id)",
+        [],
+    )?;
+
+    // 步骤 B：调用方所在文件与被调符号所在文件语言族不同（按裸名字跨语言误连）→ 清空 callee_id
+    let cross_lang = tx.execute(
+        &format!(
+            "UPDATE calls
+             SET callee_id = NULL
+             WHERE callee_id IS NOT NULL
+               AND EXISTS (
+                 SELECT 1 FROM symbols sc
+                 JOIN files fc ON fc.file_id = sc.file_id
+                 JOIN symbols t ON t.canonical_id = calls.callee_id
+                 JOIN files ft ON ft.file_id = t.file_id
+                 WHERE sc.symbol_id = calls.caller_id
+                   AND {} <> {}
+               )",
+            lang_family_sql("fc.language"),
+            lang_family_sql("ft.language")
+        ),
+        [],
+    )?;
+
+    // 步骤 C：callee_id 为空的边重连，规则：同语言族内同文件优先，其次同目录（目录 ≈ 包 / 模块），否则 symbol_id 最小
+    let linked_before: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM calls WHERE callee_id IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        &format!(
+            "UPDATE calls
+             SET callee_id = (
+                 SELECT s2.canonical_id
+                 FROM symbols sc
+                 JOIN symbols s2 ON s2.name = calls.callee_name
+                 JOIN files fc ON fc.file_id = sc.file_id
+                 JOIN files ft ON ft.file_id = s2.file_id
+                 WHERE sc.symbol_id = calls.caller_id
+                   AND {} = {}
+                 ORDER BY CASE
+                            WHEN s2.file_id = sc.file_id THEN 0
+                            WHEN rtrim(fc.file_path, replace(fc.file_path, '/', '')) = rtrim(ft.file_path, replace(ft.file_path, '/', '')) THEN 1
+                            ELSE 2 END,
+                          s2.symbol_id ASC
+                 LIMIT 1
+             )
+             WHERE callee_id IS NULL
+               AND EXISTS (SELECT 1 FROM symbols s2 WHERE s2.name = calls.callee_name)",
+            lang_family_sql("fc.language"),
+            lang_family_sql("ft.language")
+        ),
+        [],
+    )?;
+    // UPDATE 的行数包含仍未解析的边，所以用前后差值统计真正连上的边数
+    let linked_after: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM calls WHERE callee_id IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )?;
+
+    Ok((
+        dangling,
+        cross_lang,
+        (linked_after - linked_before) as usize,
+    ))
 }
 
 #[derive(Serialize)]
@@ -1967,6 +2048,36 @@ struct Stats {
     total_symbols: usize,
 }
 
+// ============================================================================
+// --scope 路径边界匹配
+// ============================================================================
+
+// --scope 归一化：去空白、去开头的 "./" 和首尾 "/"，反斜杠转正斜杠；归一化后为空表示不限范围
+fn normalize_scope(raw: Option<&String>) -> Option<String> {
+    let scope = raw?
+        .trim()
+        .trim_start_matches("./")
+        .trim_matches('/')
+        .replace('\\', "/");
+    if scope.is_empty() {
+        None
+    } else {
+        Some(scope)
+    }
+}
+
+// scope 匹配条件：等于 scope，或以 scope + "/" 开头（internal/tool 不会匹配到 internal/tools/...）。
+// 不用 LIKE：目录名里的 _ 和 % 会被当成通配符，ASCII 还会大小写不敏感。{param} 由调用方绑定 scope 原值。
+fn scope_condition(col: &str, param: &str) -> String {
+    format!("({col} = {param} OR substr({col}, 1, length({param}) + 1) = {param} || '/')")
+}
+
+// 索引库里的相对路径是否落在 scope 内，与 scope_condition 的判定一致
+fn path_in_scope(file_path: &str, scope: &str) -> bool {
+    let file_path = file_path.replace('\\', "/");
+    file_path == scope || file_path.starts_with(&format!("{}/", scope))
+}
+
 fn run_map(args: &Args) -> anyhow::Result<()> {
     let conn = Connection::open(&args.db)?;
 
@@ -1980,24 +2091,20 @@ fn run_map(args: &Args) -> anyhow::Result<()> {
     let sql_base = "SELECT file_path, name, qualified_name, symbol_type, line_start, line_end, canonical_id, signature FROM symbols JOIN files ON symbols.file_id = files.file_id";
 
     if let Some(scope) = &args.scope {
-        if !scope.is_empty() {
+        if let Some(scope) = normalize_scope(Some(scope)) {
             // === 有 Scope 过滤 ===
-            let pattern = format!("{}%", scope.replace("\\", "/"));
+            let in_scope = scope_condition("file_path", "?1");
 
             // Stats (Scoped)
             stats.total_files = conn
-                .query_row(
-                    "SELECT count(*) FROM files WHERE file_path LIKE ?1",
-                    [&pattern],
-                    |r| r.get(0),
-                )
+                .query_row(&format!("SELECT count(*) FROM files WHERE {in_scope}"), params![scope], |r| r.get(0))
                 .unwrap_or(0);
-            stats.total_symbols = conn.query_row("SELECT count(*) FROM symbols JOIN files ON symbols.file_id = files.file_id WHERE file_path LIKE ?1", [&pattern], |r| r.get(0)).unwrap_or(0);
+            stats.total_symbols = conn.query_row(&format!("SELECT count(*) FROM symbols JOIN files ON symbols.file_id = files.file_id WHERE {in_scope}"), params![scope], |r| r.get(0)).unwrap_or(0);
 
-            let sql = format!("{} WHERE file_path LIKE ?1", sql_base);
+            let sql = format!("{} WHERE {in_scope}", sql_base);
             let mut stmt = conn.prepare(&sql)?;
             let project_prefix = args.project.replace("\\", "/");
-            let rows = stmt.query_map([&pattern], |row| {
+            let rows = stmt.query_map(params![scope], |row| {
                 let rel_path: String = row.get(0)?;
                 let full_path = if project_prefix.ends_with('/') {
                     format!("{}{}", project_prefix, rel_path)
@@ -2188,6 +2295,8 @@ struct AnalysisResult {
 fn run_analyze(args: &Args) -> anyhow::Result<()> {
     let conn = Connection::open(&args.db)?;
     let query_str = args.query.as_ref().expect("Query required for analysis");
+    // --scope 子图限定：目标符号与调用关系的两端都必须落在 scope 内；归一化后为空则与不带 scope 完全一致
+    let scope = normalize_scope(args.scope.as_ref());
 
     // 1. Locate Target Node (精确匹配优先，失败后模糊匹配)
     // 改进：支持 "file_path:symbol" 格式的 qualified hint（解决 code_impact 名字歧义）
@@ -2289,6 +2398,12 @@ fn run_analyze(args: &Args) -> anyhow::Result<()> {
         }).ok()
     });
 
+    // --scope 下目标符号必须落在 scope 内：带 hint 没命中时，兜底匹配到的可能是 scope 外的同名符号
+    let target_node = match (&scope, target_node) {
+        (Some(scope), Some(node)) if !path_in_scope(&node.file_path, scope) => None,
+        (_, node) => node,
+    };
+
     let mut target = match target_node {
         Some(n) => n,
         None => {
@@ -2309,61 +2424,47 @@ fn run_analyze(args: &Args) -> anyhow::Result<()> {
     // For Dice: we need Outgoing edges (Calls).
     // For Impact: we need Incoming edges (Called By).
 
-    // Query all calls: caller_id -> callee_id (优先) / callee_name (回退兼容)
+    // Query all calls: caller_id -> callee_id
 
     println!("Building dependency graph...");
 
-    // 🆕 使用 canonical_id (String) 而不是 symbol_id (i64)
-    // Load all symbols into Map: Name -> Vec<canonical_id>
-    let mut name_to_ids: HashMap<String, Vec<String>> = HashMap::new();
-    {
-        let mut s = conn.prepare("SELECT canonical_id, name FROM symbols")?; // 🆕 canonical_id
-        let rows = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?; // 🆕 String, String
-        for r in rows {
-            if let Ok((id, name)) = r {
-                name_to_ids.entry(name).or_default().push(id);
-            }
-        }
-    }
-
     // Load all calls
-    // 🆕 使用 String (canonical_id) 而不是 i64 (symbol_id)
+    // 使用 canonical_id (String) 而不是 i64 (symbol_id)
     let mut adjacency: HashMap<String, Vec<String>> = HashMap::new(); // Caller -> Callee(s)
     let mut reverse_adjacency: HashMap<String, Vec<String>> = HashMap::new(); // Callee -> Caller(s)
 
     {
-        // JOIN symbols 获取 caller 的 canonical_id；callee 优先使用 c.callee_id
-        let mut s = conn.prepare("SELECT s.canonical_id, c.callee_id, c.callee_name FROM calls c JOIN symbols s ON c.caller_id = s.symbol_id")?;
-        let rows = s.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?,
-            ))
+        // JOIN symbols 获取 caller 的 canonical_id；callee_id 为空的调用解析不到目标符号（标准库 / 第三方），建图时直接丢弃。
+        // 不按 callee_name 回退连边：那会不分语言族地连向所有同名符号，绕过索引收尾的调用边自愈。
+        // --scope 非空时只纳入调用双方都落在该目录内的边
+        let scoped_sql = scope.as_ref().map(|_| {
+            format!(
+                "SELECT s.canonical_id, c.callee_id FROM calls c
+                 JOIN symbols s ON c.caller_id = s.symbol_id
+                 JOIN files f ON f.file_id = s.file_id
+                 JOIN symbols t ON t.canonical_id = c.callee_id
+                 JOIN files ft ON ft.file_id = t.file_id
+                 WHERE {} AND {}",
+                scope_condition("f.file_path", "?1"),
+                scope_condition("ft.file_path", "?1")
+            )
+        });
+        let mut s = conn.prepare(scoped_sql.as_deref().unwrap_or(
+            "SELECT s.canonical_id, c.callee_id FROM calls c JOIN symbols s ON c.caller_id = s.symbol_id",
+        ))?;
+        let rows = s.query_map(rusqlite::params_from_iter(scope.iter().map(String::as_str)), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
         for r in rows {
-            if let Ok((caller_canonical_id, callee_id_opt, callee_name)) = r {
-                if let Some(callee_id) = callee_id_opt {
-                    adjacency
-                        .entry(caller_canonical_id.clone())
-                        .or_default()
-                        .push(callee_id.clone());
-                    reverse_adjacency
-                        .entry(callee_id)
-                        .or_default()
-                        .push(caller_canonical_id.clone());
-                } else if let Some(callee_ids) = name_to_ids.get(&callee_name) {
-                    for callee_id in callee_ids {
-                        adjacency
-                            .entry(caller_canonical_id.clone())
-                            .or_default()
-                            .push(callee_id.clone());
-                        reverse_adjacency
-                            .entry(callee_id.clone())
-                            .or_default()
-                            .push(caller_canonical_id.clone());
-                    }
-                }
+            if let Ok((caller_canonical_id, callee_id)) = r {
+                adjacency
+                    .entry(caller_canonical_id.clone())
+                    .or_default()
+                    .push(callee_id.clone());
+                reverse_adjacency
+                    .entry(callee_id)
+                    .or_default()
+                    .push(caller_canonical_id);
             }
         }
     }
@@ -2387,9 +2488,11 @@ fn run_analyze(args: &Args) -> anyhow::Result<()> {
     // Direct
     if let Some(nodes) = primary_graph.get(&target_id) {
         for cid in nodes {
+            // 忽略无效边：边指向的符号已不存在（库被外部改动）时跳过该边，不中止整个分析
+            let Some(node) = get_node_by_id(&conn, cid).optional()? else {
+                continue;
+            };
             affected_nodes.insert(cid.clone());
-            // Get Node Info
-            let node = get_node_by_id(&conn, cid)?;
             direct_nodes.push(CallerInfo {
                 node,
                 call_type: "direct".to_string(),
@@ -2416,8 +2519,11 @@ fn run_analyze(args: &Args) -> anyhow::Result<()> {
             for cid in nodes {
                 if !visited.contains(cid) {
                     visited.insert(cid.clone());
+                    // 忽略无效边：同 Direct，取不到节点则跳过
+                    let Some(node) = get_node_by_id(&conn, cid).optional()? else {
+                        continue;
+                    };
                     affected_nodes.insert(cid.clone());
-                    let node = get_node_by_id(&conn, cid)?;
                     indirect_nodes.push(CallerInfo {
                         node,
                         call_type: "indirect".to_string(),
@@ -3371,5 +3477,217 @@ def main():
         assert!(calls
             .iter()
             .any(|call| call.caller_temp_id == main_tid && call.callee_name == "cmd_foo"));
+    }
+
+    // 测试夹具：插入一个文件，返回 file_id
+    fn insert_file(conn: &Connection, file_path: &str, language: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO files (file_path, file_hash, language, updated_at) VALUES (?1, 'hash', ?2, 0)",
+            params![file_path, language],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn lang_family_sql_groups_related_extensions() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        let expectations = [
+            ("js", "js"),
+            ("ts", "js"),
+            ("tsx", "js"),
+            ("c", "c"),
+            ("cpp", "c"),
+            ("h", "c"),
+            ("html", "html"),
+            ("htm", "html"),
+            ("go", "go"),
+            ("py", "py"),
+            ("rs", "rs"),
+        ];
+        for (language, expected) in expectations {
+            let file_path = format!("sample.{}", language);
+            insert_file(&conn, &file_path, language);
+            let family: String = conn
+                .query_row(
+                    &format!(
+                        "SELECT {} FROM files WHERE file_path = ?1",
+                        lang_family_sql("language")
+                    ),
+                    [&file_path],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(family, expected, "language {} 的语言族", language);
+        }
+    }
+
+    // 测试夹具：插入一个符号，返回 (symbol_id, canonical_id)
+    fn insert_symbol(conn: &Connection, file_id: i64, name: &str) -> (i64, String) {
+        let file_path: String = conn
+            .query_row(
+                "SELECT file_path FROM files WHERE file_id = ?1",
+                [file_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let canonical_id = format!("func:{}::{}", file_path, name);
+        conn.execute(
+            "INSERT INTO symbols (file_id, name, qualified_name, canonical_id, symbol_type)
+             VALUES (?1, ?2, ?2, ?3, 'function')",
+            params![file_id, name, canonical_id],
+        )
+        .unwrap();
+        (conn.last_insert_rowid(), canonical_id)
+    }
+
+    // 测试夹具：插入一条调用边，返回 call_id
+    fn insert_call(
+        conn: &Connection,
+        caller_id: i64,
+        callee_name: &str,
+        callee_id: Option<&str>,
+    ) -> i64 {
+        conn.execute(
+            "INSERT INTO calls (caller_id, callee_name, call_line, callee_id) VALUES (?1, ?2, 0, ?3)",
+            params![caller_id, callee_name, callee_id],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    // 读取一条边当前的 callee_id
+    fn callee_id_of(tx: &rusqlite::Transaction, call_id: i64) -> Option<String> {
+        tx.query_row(
+            "SELECT callee_id FROM calls WHERE call_id = ?1",
+            [call_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn relink_calls_self_heals_call_edges() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        let go_a = insert_file(&conn, "a.go", "go");
+        let go_b = insert_file(&conn, "b.go", "go");
+        let go_e = insert_file(&conn, "e.go", "go");
+        let ts_c = insert_file(&conn, "c.ts", "ts");
+        let tsx_d = insert_file(&conn, "d.tsx", "tsx");
+
+        // 插入顺序决定 symbol_id：让跨语言族 / 跨文件候选排在前面，
+        // 这样重连结果只能是由语言族条件和“同文件优先”选出来的，而不是碰巧取了最小 id
+        let (_, _) = insert_symbol(&conn, go_b, "local"); // symbol_id 1
+        let (alpha_id, _) = insert_symbol(&conn, go_a, "alpha"); // symbol_id 2
+        let (_, local_a) = insert_symbol(&conn, go_a, "local"); // symbol_id 3
+        let (make_ts_id, make_ts) = insert_symbol(&conn, ts_c, "make"); // symbol_id 4
+        let (_, _) = insert_symbol(&conn, ts_c, "helper"); // symbol_id 5
+        let (_, render_ts) = insert_symbol(&conn, ts_c, "render"); // symbol_id 6
+        let (_, helper_b) = insert_symbol(&conn, go_b, "helper"); // symbol_id 7
+        let (_, _) = insert_symbol(&conn, go_e, "helper"); // symbol_id 8
+        let (_, _) = insert_symbol(&conn, tsx_d, "render"); // symbol_id 9
+        let (panel_tsx_id, _) = insert_symbol(&conn, tsx_d, "panel"); // symbol_id 10
+
+        // 边 1：已悬空（被调符号不存在）
+        let dangling = insert_call(&conn, alpha_id, "gone", Some("func:a.go::gone"));
+        // 边 2：Go 调用方连到了 TS 同名符号（跨语言族）
+        let cross_lang = insert_call(&conn, alpha_id, "make", Some(&make_ts));
+        // 边 3：未解析，存在同语言族匹配
+        let same_family = insert_call(&conn, alpha_id, "helper", None);
+        // 边 4：未解析，只有跨语言族候选
+        let cross_only = insert_call(&conn, alpha_id, "render", None);
+        // 边 5：未解析，同文件候选 id 更大（同文件优先应压过 symbol_id 最小）
+        let same_file = insert_call(&conn, alpha_id, "local", None);
+        // 边 6：已连且同语言族（ts → ts），应保持不变
+        let keep = insert_call(&conn, make_ts_id, "render", Some(&render_ts));
+        // 边 7：未解析，tsx 调用方连 ts 定义（同属 js 族）
+        let tsx_caller = insert_call(&conn, panel_tsx_id, "make", None);
+
+        let tx = conn.transaction().unwrap();
+        // 悬空 1 条；跨语言族 1 条；真正连上 3 条（边 3 / 5 / 7），未解析的边不计入 linked
+        assert_eq!(relink_calls(&tx).unwrap(), (1, 1, 3));
+
+        assert_eq!(callee_id_of(&tx, dangling), None);
+        assert_eq!(callee_id_of(&tx, cross_lang), None);
+        assert_eq!(callee_id_of(&tx, same_family), Some(helper_b));
+        assert_eq!(callee_id_of(&tx, cross_only), None);
+        assert_eq!(callee_id_of(&tx, same_file), Some(local_a));
+        assert_eq!(callee_id_of(&tx, keep), Some(render_ts));
+        assert_eq!(callee_id_of(&tx, tsx_caller), Some(make_ts));
+        tx.commit().unwrap();
+
+        // 幂等：边已收敛后再跑一次，不应再有清空或重连
+        let tx = conn.transaction().unwrap();
+        assert_eq!(relink_calls(&tx).unwrap(), (0, 0, 0));
+        tx.commit().unwrap();
+    }
+
+    // scope 只按路径段边界匹配：SQL 条件与 path_in_scope 的判定必须逐条一致
+    #[test]
+    fn scope_matches_on_path_boundary_only() {
+        assert_eq!(
+            normalize_scope(Some(&" ./internal/tool/ ".to_string())).as_deref(),
+            Some("internal/tool")
+        );
+        assert_eq!(normalize_scope(Some(&String::new())), None);
+        assert_eq!(normalize_scope(None), None);
+
+        let conn = Connection::open_in_memory().unwrap();
+        let stored = [
+            "internal/tool/a.go",
+            "internal/tool",
+            "internal/tools/b.go",
+            "internal/tool_x/c.go",
+            "internal/tool%d/e.go",
+            "Internal/Tool/f.go",
+        ];
+        for scope in ["internal/tool", "internal/tool_x", "internal/tool%", "Internal/Tool"] {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT value FROM (SELECT ?1 AS value) WHERE {}",
+                    scope_condition("value", "?2")
+                ))
+                .unwrap();
+            for path in stored {
+                let hit = stmt
+                    .query_row(params![path, scope], |_| Ok(true))
+                    .optional()
+                    .unwrap()
+                    .unwrap_or(false);
+                assert_eq!(hit, path_in_scope(path, scope), "scope {scope:?} path {path:?}");
+            }
+        }
+
+        let in_tool: Vec<&str> = stored
+            .iter()
+            .copied()
+            .filter(|p| path_in_scope(p, "internal/tool"))
+            .collect();
+        assert_eq!(in_tool, ["internal/tool/a.go", "internal/tool"]);
+    }
+
+    // 同名函数分布在多个目录：调用方连到自己目录下的定义，而不是 id 最小的那个
+    #[test]
+    fn relink_calls_prefers_same_directory() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+
+        // other 目录先插入，它的 Shared id 最小
+        let other = insert_file(&conn, "other/shared.go", "go");
+        let pkg = insert_file(&conn, "pkg/shared.go", "go");
+        let caller = insert_file(&conn, "pkg/caller.go", "go");
+        insert_symbol(&conn, other, "Shared");
+        let (_, pkg_shared) = insert_symbol(&conn, pkg, "Shared");
+        let (caller_id, _) = insert_symbol(&conn, caller, "Caller");
+
+        let call = insert_call(&conn, caller_id, "Shared", None);
+        let tx = conn.transaction().unwrap();
+        assert_eq!(relink_calls(&tx).unwrap(), (0, 0, 1));
+        assert_eq!(callee_id_of(&tx, call), Some(pkg_shared));
+        tx.commit().unwrap();
     }
 }

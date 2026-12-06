@@ -1,7 +1,6 @@
 package core
 
 import (
-	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -74,6 +73,11 @@ func NewDatabaseManager(dbPath string) (*DatabaseManager, error) {
 	return mgr, nil
 }
 
+// DBPath 返回当前库文件绝对路径（供工具回显目标库，暴露误绑定）。
+func (m *DatabaseManager) DBPath() string {
+	return m.dbPath
+}
+
 func (m *DatabaseManager) init() error {
 	// 确保目录存在
 	dir := filepath.Dir(m.dbPath)
@@ -96,6 +100,8 @@ func (m *DatabaseManager) init() error {
 		"PRAGMA foreign_keys = ON",
 		"PRAGMA journal_mode = WAL",
 		"PRAGMA synchronous = NORMAL",
+		// WAL 体积兜底：checkpoint 后回收 wal 文件，防长期滞涨（默认 -1 不回收）
+		"PRAGMA journal_size_limit = 8388608",
 	}
 
 	for _, p := range pragmas {
@@ -165,22 +171,6 @@ func (m *DatabaseManager) healSchema() error {
 			session_id TEXT,
 			timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
 		)`,
-		`CREATE TABLE IF NOT EXISTS tasks (
-			task_id TEXT PRIMARY KEY,
-			description TEXT,
-			task_type TEXT,
-			parent_task_id TEXT,
-			understanding TEXT,
-			execution_plan TEXT,
-			status TEXT DEFAULT 'in_progress',
-			meta_data TEXT,
-			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-			completed_at DATETIME,
-			summary TEXT,
-			pitfalls TEXT,
-			current_focus TEXT
-		)`,
 		`CREATE TABLE IF NOT EXISTS system_state (
 			key TEXT PRIMARY KEY,
 			value TEXT,
@@ -193,7 +183,6 @@ func (m *DatabaseManager) healSchema() error {
 			priority TEXT DEFAULT 'medium',
 			context TEXT,
 			result_summary TEXT,
-			related_task_id TEXT,
 			expires_at DATETIME,
 			status TEXT DEFAULT 'open',
 			tag TEXT,
@@ -245,6 +234,28 @@ func (m *DatabaseManager) healSchema() error {
 		}
 	}
 
+	// 4. 清理已下架功能的遗留结构（幂等；仅老库存在，新库为空操作）
+	// 子表先于父表删除：外键开启时，先删被引用的父表会因残留子行报约束错误。
+	retired := []string{
+		"DROP TABLE IF EXISTS task_chain_events",
+		"DROP TABLE IF EXISTS task_chains",
+		"DROP TABLE IF EXISTS tasks",
+	}
+	for _, s := range retired {
+		if _, err := m.db.Exec(s); err != nil {
+			return err
+		}
+	}
+	var hasRelatedTaskID int
+	if err := m.db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('pending_hooks') WHERE name = 'related_task_id'").Scan(&hasRelatedTaskID); err != nil {
+		return err
+	}
+	if hasRelatedTaskID > 0 {
+		if _, err := m.db.Exec("ALTER TABLE pending_hooks DROP COLUMN related_task_id"); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -261,25 +272,6 @@ func (m *DatabaseManager) QueryRow(query string, args ...interface{}) *sql.Row {
 // Query 执行多行查询
 func (m *DatabaseManager) Query(query string, args ...interface{}) (*sql.Rows, error) {
 	return m.db.Query(query, args...)
-}
-
-// WithTx 在单个事务中执行数据库写入逻辑。
-func (m *DatabaseManager) WithTx(ctx context.Context, fn func(*sql.Tx) error) error {
-	return with_sqlite_busy_retry(func() error {
-		tx, err := m.db.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		if err := fn(tx); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-		return nil
-	})
 }
 
 // Close 关闭连接

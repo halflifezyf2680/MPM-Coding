@@ -10,12 +10,11 @@ import (
 
 // fact 表（项目根 known-facts.md）：项目经验事实的唯一 SSOT。
 // 开放 markdown 表格（状态/类型/内容/scope 四列），人可读、git 可提交、外部脚本可维护。
-// 读取每次直读文件——写入下一轮即生效（热加载），无索引无缓存。
-// 状态流转只有人工/脚本/gate-fail 提示三条路径，无自动演化。
+// 只读：每次直读文件——人工/脚本编辑后下一轮即生效（热加载），无索引无缓存。
+// 状态流转只有人工/脚本两条路径，无自动演化、无代码写入端。
 
 const (
 	factFileName        = "known-facts.md"
-	factHeader          = "# Known Facts\n\n| 状态 | 类型 | 内容 | scope |\n|---|---|---|---|\n"
 	factActiveThreshold = 20 // active 行数超过时提示维护者剪枝
 	factLineMaxRunes    = 120
 )
@@ -69,49 +68,6 @@ func loadFactRows(projectRoot string) (rows []factRow, warnings []string, path s
 	}
 	rows, warnings = parseFactTable(string(data))
 	return rows, warnings, path, true
-}
-
-// appendFactRow 原子追加一行到 fact 文件；文件不存在则创建（带表头）。
-// 内容列中的竖线被替换，防止破坏表格结构。
-func appendFactRow(projectRoot, status, factType, text, scope string) error {
-	path := filepath.Join(projectRoot, factFileName)
-	text = strings.ReplaceAll(strings.TrimSpace(text), "|", "∣")
-	scope = strings.ReplaceAll(strings.TrimSpace(scope), "|", "∣")
-	line := fmt.Sprintf("| %s | %s | %s | %s |", status, factType, text, scope)
-
-	existing, _ := os.ReadFile(path)
-	content := string(existing)
-	if content == "" {
-		content = factHeader
-	} else if !strings.HasSuffix(content, "\n") {
-		content += "\n"
-	}
-	content += line + "\n"
-
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(content), 0644); err != nil {
-		return fmt.Errorf("写入临时文件失败: %w", err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("重命名失败: %w", err)
-	}
-	return nil
-}
-
-// appendFactObservations 将 memo/gate-fail 沉淀的可复用观察写入 fact 表（candidate）。
-func appendFactObservations(projectRoot string, observations []string) (int, error) {
-	written := 0
-	for _, obs := range observations {
-		obs = strings.TrimSpace(obs)
-		if obs == "" {
-			continue
-		}
-		if err := appendFactRow(projectRoot, "candidate", "observation", obs, "project"); err != nil {
-			return written, err
-		}
-		written++
-	}
-	return written, nil
 }
 
 // factTypePriority 铁律/避坑类经验优先于一般成功模式。

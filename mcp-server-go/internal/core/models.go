@@ -17,40 +17,6 @@ type Memo struct {
 	Timestamp time.Time      `db:"timestamp"`
 }
 
-// Task 任务上下文
-type Task struct {
-	TaskID          string         `db:"task_id"`
-	Description     string         `db:"description"`
-	TaskType        sql.NullString `db:"task_type"`
-	ParentTaskID    sql.NullString `db:"parent_task_id"`
-	Understanding   sql.NullString `db:"understanding"`
-	ExecutionPlan   sql.NullString `db:"execution_plan"` // JSON string
-	Status          string         `db:"status"`
-	MetaData        sql.NullString `db:"meta_data"` // JSON string
-	CreatedAt       time.Time      `db:"created_at"`
-	UpdatedAt       time.Time      `db:"updated_at"`
-	CompletedAt     sql.NullTime   `db:"completed_at"`
-	Summary         sql.NullString `db:"summary"`
-	Pitfalls        sql.NullString `db:"pitfalls"`
-	CurrentFocus    sql.NullString `db:"current_focus"`
-	TopLevelMission string         `db:"-"` // Virtual field for meta_data mapping
-}
-
-// TaskStep 任务步骤历史
-type TaskStep struct {
-	ID            int64     `db:"id"`
-	TaskID        string    `db:"task_id"`
-	StepNumber    int       `db:"step_number"`
-	CurrentStep   string    `db:"current_step"`
-	Observation   string    `db:"observation"`
-	Reflection    string    `db:"reflection"`
-	Status        string    `db:"status"`
-	YieldType     string    `db:"yield_type"`
-	SuggestedTool string    `db:"suggested_tool"`
-	SubtaskID     string    `db:"subtask_id"`
-	CreatedAt     time.Time `db:"created_at"`
-}
-
 // ConstraintRule 约束规则
 type ConstraintRule struct {
 	ID             int64     `db:"id"`

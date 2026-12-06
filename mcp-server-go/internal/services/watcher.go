@@ -198,12 +198,12 @@ func (w *FileWatcher) handleEvent(event fsnotify.Event) {
 
 // shouldIgnore 判断文件是否需要忽略
 func (w *FileWatcher) shouldIgnore(relPath string) bool {
-	// 排除 .mpm-data 下的所有文件
-	if strings.HasPrefix(relPath, ".mpm-data/") {
-		return true
-	}
-	if strings.HasPrefix(relPath, ".git/") {
-		return true
+	// 排除目录本身和它下面的文件。目录内文件增删时，上一级目录的监听会收到该目录条目的变更事件；
+	// .mpm-data 里的索引库每次查询都会动，不滤掉会不停重置防抖，真正的代码变更永远下发不了。
+	for _, seg := range strings.Split(relPath, "/") {
+		if excludeDirNames[seg] {
+			return true
+		}
 	}
 
 	// 只关注源代码文件（按扩展名粗筛）
@@ -230,17 +230,23 @@ func (w *FileWatcher) scheduleFlush() {
 	if w.timer != nil {
 		w.timer.Stop()
 	}
-	w.timer = time.AfterFunc(time.Duration(w.debounceMs)*time.Millisecond, func() {
-		w.mu.Lock()
-		defer w.mu.Unlock()
+	w.timer = time.AfterFunc(time.Duration(w.debounceMs)*time.Millisecond, w.flush)
+}
 
-		if w.stopped || len(w.staleFiles) == 0 {
-			return
-		}
+// flush 把静默期内积累的变更文件交给回调。
+// DrainStaleFiles 自己加锁，这里不能再持锁调用，否则互斥锁重入导致回调永久挂起。
+func (w *FileWatcher) flush() {
+	if w.isStopped() {
+		return
+	}
+	files := w.DrainStaleFiles()
+	if len(files) > 0 && w.onStale != nil {
+		w.onStale(files)
+	}
+}
 
-		files := w.DrainStaleFiles()
-		if w.onStale != nil {
-			w.onStale(files)
-		}
-	})
+func (w *FileWatcher) isStopped() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.stopped
 }

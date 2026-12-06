@@ -44,6 +44,8 @@ Phase 1 lets the Rust side see all files, matching parsers by real extensions, c
 
 This is not "rebuild the index" or "full scan." It only re-parses the few files that actually changed.
 
+Every index pass (incremental or full) ends by removing deleted files and then re-linking call edges: edges whose target symbol no longer exists, and edges whose caller and callee live in different language families, are cleared and then re-linked by name within the same language family (same file first, then same directory — a directory is a package or module — then the first-indexed symbol of that name). Renaming, moving, or deleting a symbol — or having third-party code in another language inside the tree — leaves no dangling or cross-language edges behind.
+
 ### 2.4 Index Freshness: Three-Layer Cache
 
 | Layer | Mechanism | Threshold |
@@ -53,6 +55,8 @@ This is not "rebuild the index" or "full scan." It only re-parses the few files 
 | Database | `files` table existence + row count check | - |
 
 Freshness is automatically checked before tool calls; incremental indexing is triggered only when expired. This avoids rebuilding on every single call.
+
+When the index database is missing, tools do not rebuild it: every index tool passes through one entry guard that intercepts the call and asks for `initialize_project` when the project is unbound, the index database is missing, or a background build is still running or has failed. `force_full_index=true` bypasses both "unchanged, skip" checks and re-parses every file — a real rebuild.
 
 ### 2.5 Performance
 
@@ -195,7 +199,7 @@ Wide keyword matching (substring across type/content/scope columns)
 
 Matching deliberately stays a wide bag-of-words: false positives are cheap (the consuming LLM skips them at a glance), misses are expensive (that experience never enters context). Semantic judgment belongs to the consumer; the pipeline only does traffic control.
 
-**Event-driven writes**: neither path relies on LLM self-initiative — `memo` optional field `fact_observations` (appends candidates after saving). Zero automatic status evolution: flips happen only via manual edits or scripts; pruning belongs to git code review.
+**Writes: manual/scripts only.** The former `memo` optional field `fact_observations` (auto-append candidate) was removed: in practice candidates were accumulate-only — LLM flooding cost nothing while manually flipping status had infinite friction, leaving hundreds of dead rows with zero recall. Experience memory returns to the single memo path (pitfall category, recall-searchable); the fact table is positioned as a small hand-curated set. Zero automatic status evolution: flips happen only via manual edits or scripts; pruning belongs to git code review.
 
 Design rationale: this structure replaces the confidence-evolution engine (before/after_action self-reported loop) — which saw zero real-world calls in three months and whose evolution outputs had no consumer. Per the WikiSkill ablation (arXiv 2608.27454), giving the execution agent direct access to the raw knowledge base lowers scores; execution context should consume curated artifacts — "active filter + type ranking + one-line truncation" is the lowest-cost compilation layer.
 
@@ -204,7 +208,7 @@ Design rationale: this structure replaces the confidence-evolution engine (befor
 ```
 File change → watcher detects (2000ms debounce) → marks staleFiles
                                                   ↓
-Tool call → ensureFresh() → extract staleFiles → IndexFiles() incremental indexing
+Tool call → index-tool entry guard (requireIndexReady) → extract staleFiles → IndexFiles() incremental indexing
 ```
 
 This is not "rebuild index as soon as a file changes," but "mark dirty, wash when needed." This avoids frequent indexing caused by rapid consecutive saves (IDE auto-save).

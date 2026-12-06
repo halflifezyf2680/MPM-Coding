@@ -16,7 +16,6 @@ The fun of AI coding can be quickly destroyed by real projects:
 ```
 "where is that function again?"        → guesses file paths
 "this change should be fine"           → no impact analysis
-12-step task dies at step 7            → no checkpoint, no resume
 "why did we change this last week?"    → nobody remembers
 ```
 
@@ -32,12 +31,12 @@ MPM doesn't make the model smarter. MPM makes the work **finishable**.
  locate          analyze          execute          record
 ┌──────────┐   ┌──────────┐   ┌──────────┐   ┌──────────┐
 │          │   │          │   │          │   │          │
-│  code_   │──▶│  code_   │──▶│  task_   │──▶│   memo   │
-│  search  │   │  impact  │   │  chain   │   │          │
+│  code_   │──▶│  code_   │──▶│  system_ │──▶│   memo   │
+│  search  │   │  impact  │   │  hook    │   │          │
 │          │   │          │   │          │   │          │
 └──────────┘   └──────────┘   └──────────┘   └──────────┘
-  AST-powered     call graph      phased         SSOT
-  symbol loc.     risk check      w/ gates       change log
+  AST-powered     call graph      park on block  SSOT
+  symbol loc.     risk check      not lost       change log
 ```
 
 Every modification follows: **find → assess → change → record**.

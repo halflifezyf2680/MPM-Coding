@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	headerMemos = "## 📝 Memos (%d)\n\n"
-	formatMemo  = "- **[%d] %s** (%s) %s: %s\n"
+	headerMemos         = "## 📝 Memos (%d)\n\n"
+	memoContentMaxRunes = 240
+	recallTotalMaxChars = 6000
 )
 
 type index_build_status struct {
@@ -98,7 +99,9 @@ func startTimelineTarget(target string) error {
 	return errors.New(strings.Join(failures, "; "))
 }
 
-func startAsyncIndexBuild(projectRoot string, ai *services.ASTIndexer, forceFull bool) {
+// startAsyncIndexBuild 在后台构建索引，并在会话上记录构建状态供入口守卫拦截：
+// 构建中与构建失败期间，索引类工具都不可用，直到显式重新 initialize_project。
+func (sm *SessionManager) startAsyncIndexBuild(projectRoot string, ai *services.ASTIndexer, forceFull bool) {
 	startedAt := time.Now()
 	mode := "auto"
 	if forceFull {
@@ -110,6 +113,12 @@ func startAsyncIndexBuild(projectRoot string, ai *services.ASTIndexer, forceFull
 		StartedAt: startedAt.Format(time.RFC3339),
 	})
 
+	sm.mu.Lock()
+	sm.building = true
+	sm.buildMode = mode
+	sm.buildErr = ""
+	sm.mu.Unlock()
+
 	go func(root string, started time.Time) {
 		var (
 			result *services.IndexResult
@@ -120,6 +129,15 @@ func startAsyncIndexBuild(projectRoot string, ai *services.ASTIndexer, forceFull
 		} else {
 			result, err = ai.Index(root)
 		}
+
+		sm.mu.Lock()
+		sm.building = false
+		sm.buildErr = ""
+		if err != nil {
+			sm.buildErr = err.Error()
+		}
+		sm.mu.Unlock()
+
 		if err != nil {
 			writeIndexStatus(root, index_build_status{
 				Status:     "failed",
@@ -145,7 +163,7 @@ func startAsyncIndexBuild(projectRoot string, ai *services.ASTIndexer, forceFull
 // InitArgs 初始化参数
 type InitArgs struct {
 	ProjectRoot    string `json:"project_root,omitempty" jsonschema:"description=项目根路径 (绝对路径，留空自动探测)"`
-	ForceFullIndex bool   `json:"force_full_index,omitempty" jsonschema:"description=强制全量索引（禁用大仓库bootstrap策略，默认false）"`
+	ForceFullIndex bool   `json:"force_full_index,omitempty" jsonschema:"description=全量重建索引：重新解析全部文件并重连所有调用边（默认 false，按文件变化增量更新）"`
 	SkipRules      bool   `json:"skip_rules,omitempty" jsonschema:"description=跳过AGENTS.md协议注入（上下文已有MPM协议时使用，默认false）"`
 }
 
@@ -156,13 +174,28 @@ type SessionManager struct {
 
 	mu         sync.Mutex
 	watcher    *services.FileWatcher
-	ai         *services.ASTIndexer
-	staleFiles []string // watcher 回调写入，ensureFresh 消费
+	staleFiles []string // watcher 回调写入，refreshIndex 消费
+	building   bool     // initialize_project 启动的后台索引构建中
+	buildMode  string   // 后台构建模式：auto / full
+	buildErr   string   // 最近一次后台构建的失败原因；成功后清空
 }
 
-// StartWatcher 启动文件监控，在 initialize_project 成功后调用
-func (sm *SessionManager) StartWatcher(projectRoot string, ai *services.ASTIndexer) {
-	sm.ai = ai
+// indexBuildState 返回后台构建导致的不可用原因；空串表示没有构建在挡路。
+func (sm *SessionManager) indexBuildState() string {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	switch {
+	case sm.building:
+		return fmt.Sprintf("⏳ 索引正在后台构建（mode=%s），暂时不可用。请稍后重试，或先用 index_status 查看进度。", sm.buildMode)
+	case sm.buildErr != "":
+		return fmt.Sprintf("❌ 上次索引构建失败：%s\n\n请重新调用 initialize_project(project_root=\"%s\", force_full_index=true) 重建索引。",
+			sm.buildErr, sm.ProjectRoot)
+	}
+	return ""
+}
+
+// StartWatcher 启动文件监控，在 initialize_project 成功后调用；变更只登记到变更名单，查询时由 refreshIndex 消费
+func (sm *SessionManager) StartWatcher(projectRoot string) {
 	w, err := services.NewFileWatcher(projectRoot, services.WatcherConfig{
 		DebounceMs: 2000,
 		OnStale: func(changedFiles []string) {
@@ -188,30 +221,11 @@ func (sm *SessionManager) StopWatcher() {
 	}
 }
 
-// ensureFresh 检查是否有文件变更，如果有则触发增量索引
-func (sm *SessionManager) ensureFresh() {
-	if sm.watcher == nil || sm.ai == nil {
-		return
-	}
-
-	sm.mu.Lock()
-	files := sm.staleFiles
-	sm.staleFiles = nil
-	sm.mu.Unlock()
-
-	if len(files) == 0 {
-		return
-	}
-
-	// 增量索引变更文件
-	sm.ai.IndexFiles(sm.ProjectRoot, files)
-}
-
 // SystemRecallArgs 历史召回参数
 type SystemRecallArgs struct {
 	Keywords string `json:"keywords" jsonschema:"required,description=检索关键词"`
 	Category string `json:"category,omitempty" jsonschema:"description=过滤类型 (开发/重构/避坑等)"`
-	Limit    int    `json:"limit,omitempty" jsonschema:"default=20,description=返回条数"`
+	Limit    int    `json:"limit,omitempty" jsonschema:"default=8,description=返回条数(默认8，精而少)"`
 }
 
 // IndexStatusArgs 索引状态参数
@@ -230,17 +244,20 @@ func RegisterSystemTools(s *server.MCPServer, sm *SessionManager, ai *services.A
 		mcp.WithDescription(`initialize_project - 初始化项目环境与数据库
 
 用途：
-  任何其他 MPM 操作前，必须先调用此工具初始化项目环境。它会建立数据库索引、检测技术栈并生成项目规则。
+  为指定项目建立索引库并启动后台索引。索引类工具（code_search / project_map / flow_trace / code_impact）
+  在项目未绑定、索引库缺失、或后台构建未完成时会直接拦截并提示调用本工具；它们不会自行重建索引。
 
 参数：
   project_root (必填)
     项目根目录的绝对路径。如果留空，工具会尝试自动探测。
   force_full_index (可选)
-    强制全量索引（禁用大仓库 bootstrap 策略）。默认 false。
+    全量重建索引：重新解析全部文件并重连所有调用边，索引损坏时使用。
+    默认 false，此时只按文件变化增量更新。
   skip_rules (可选)
     跳过 AGENTS.md 协议注入。默认 false。
 
 说明：
+  - 索引在后台构建，返回时未必就绪；就绪前索引类工具会被拦截，可用 index_status 查看进度。
   - 手动指定 project_root 时必须使用绝对路径。
   - 调用前先检查你的上下文/系统提示词中是否已包含 MPM 协议（如用户级
     AGENTS.md 已有 MPM 工具协议）。若已包含，传 skip_rules=true 避免项目级
@@ -288,7 +305,9 @@ func RegisterSystemTools(s *server.MCPServer, sm *SessionManager, ai *services.A
 
 参数策略：
   keywords (必填)
-    想查什么就填什么，支持模糊匹配（空格拆分）。
+    想查什么就填什么：文件名/符号名（会匹配 path 列）、决策关键词、避坑现象；
+    中文可直接写整句（服务端会拆 bigram），多词用空格/逗号分隔。
+    known-facts 表会同时命中。
   
   category (可选)
     缩小范围：如 "避坑" / "开发" / "决策"
@@ -365,8 +384,8 @@ func wrapInit(sm *SessionManager, ai *services.ASTIndexer) server.ToolHandlerFun
 		}
 
 		if root == "" {
-			// 自动探测
-			root = core.DetectProjectRoot()
+			// 自动探测（三层信任链 env > anchor > cwd）
+			root, _ = core.DetectProjectRoot()
 		}
 
 		if root == "" {
@@ -413,13 +432,14 @@ func wrapInit(sm *SessionManager, ai *services.ASTIndexer) server.ToolHandlerFun
 		sm.Memory = mem
 		sm.ProjectRoot = absRoot
 
-		// 6. 植入 visualize_history.py (Timeline 生成脚本)
-		// 写入到项目根目录，如果不存在或强制更新（这里简化为覆盖）
-		scriptPath := filepath.Join(absRoot, "visualize_history.py")
+	// 6. 植入 visualize_history.py (Timeline 生成脚本)：只在缺失时写入，不覆盖已有文件
+	scriptPath := filepath.Join(absRoot, "visualize_history.py")
+	if _, statErr := os.Stat(scriptPath); os.IsNotExist(statErr) {
 		if err := os.WriteFile(scriptPath, []byte(VisualizeHistoryScript), 0644); err != nil {
-			// 记录警告但不阻断
-			fmt.Printf("Warning: Failed to inject visualize_history.py: %v\n", err)
+			// 记录警告但不阻断（stdio MCP 服务器的 stdout 是协议流，日志只能走 stderr）
+			fmt.Fprintf(os.Stderr, "[MCP-Go][WARN] Failed to inject visualize_history.py: %v\n", err)
 		}
+	}
 
 		// 7. 将 MPM 协议注入 AGENTS.md 顶部（marker 区段，幂等），客户端自动加载，无需人工复制。
 		// skip_rules：LLM 预判上下文已含 MPM 协议（如用户级 AGENTS.md）时跳过，避免双重注入稀释注意力。
@@ -433,18 +453,28 @@ func wrapInit(sm *SessionManager, ai *services.ASTIndexer) server.ToolHandlerFun
 			}
 		}
 
-		// 8. 异步启动索引，避免大项目初始化阻塞/超时
-		startAsyncIndexBuild(absRoot, ai, args.ForceFullIndex)
-	// 9. 启动文件监控（懒更新：变更只标记 stale，查询时触发增量索引）
-		sm.StartWatcher(absRoot, ai)
-		statusPath := filepath.ToSlash(indexStatusFile(absRoot))
-		mode := "auto"
-		if args.ForceFullIndex {
-			mode = "full"
-		}
-		indexStatus := fmt.Sprintf("🚀 后台构建中（mode=%s, 状态文件: %s）", mode, statusPath)
+		// 8. 重复初始化时先停掉旧项目的文件监听并清空它留下的陈旧文件，避免监听器泄漏与跨项目文件混入
+		sm.StopWatcher()
+		sm.mu.Lock()
+		sm.staleFiles = nil
+		sm.mu.Unlock()
 
-		return mcp.NewToolResultText(fmt.Sprintf("✅ 项目初始化成功！\n\n项目目录: %s\n数据库已准备就绪。\nAST 索引: %s%s", absRoot, indexStatus, rulesMsg)), nil
+		// 9. 异步启动索引，避免大项目初始化阻塞/超时。构建完成前索引类工具会被入口守卫拦截。
+		sm.startAsyncIndexBuild(absRoot, ai, args.ForceFullIndex)
+		// 10. 启动文件监控（懒更新：变更只登记 stale，查询时由入口守卫触发增量索引）
+		sm.StartWatcher(absRoot)
+
+		buildNote := "后台增量构建中"
+		if args.ForceFullIndex {
+			buildNote = "后台全量重建中（重新解析全部文件）"
+		}
+		indexStatus := fmt.Sprintf(
+			"🚀 索引%s，尚未就绪；完成前索引类工具会被拦截，可用 index_status 查看进度（状态文件: %s）",
+			buildNote, filepath.ToSlash(indexStatusFile(absRoot)),
+		)
+
+		return mcp.NewToolResultText(fmt.Sprintf("✅ 项目初始化已启动！\n\n项目目录: %s\n索引库: %s\nAST 索引: %s%s",
+			absRoot, filepath.ToSlash(services.IndexDBPath(absRoot)), indexStatus, rulesMsg)), nil
 	}
 }
 
@@ -759,19 +789,48 @@ func wrapSystemRecall(sm *SessionManager) server.ToolHandlerFunc {
 		var sb strings.Builder
 		sb.WriteString(factSection)
 
-		// 输出 Memos
+		// 输出 Memos：带来源（path/session）并受总预算约束。
+		// 记忆的价值在于"能回跳到证据"；只给结论等于把追溯成本转嫁给模型。
 		if len(memos) > 0 {
 			sb.WriteString(fmt.Sprintf(headerMemos, len(memos)))
-			for _, m := range memos {
-				sb.WriteString(fmt.Sprintf(formatMemo,
-					m.ID,
-					m.Timestamp.Format("2006-01-02 15:04"),
-					m.Category,
-					m.Act,
-					m.Content))
+			omitted := 0
+			truncated := 0
+			for i, m := range memos {
+				if sb.Len() >= recallTotalMaxChars {
+					omitted = len(memos) - i
+					break
+				}
+				content := strings.TrimSpace(m.Content)
+				if r := []rune(content); len(r) > memoContentMaxRunes {
+					content = string(r[:memoContentMaxRunes]) + "…"
+					truncated++
+				}
+				line := fmt.Sprintf("- **[%d] %s** (%s) %s",
+					m.ID, m.Timestamp.Format("2006-01-02 15:04"), m.Category, m.Act)
+				if p := strings.TrimSpace(m.Path); p != "" && p != "-" {
+					line += " `" + p + "`"
+				}
+				if m.SessionID.Valid && m.SessionID.String != "" {
+					line += " s=" + shortSession(m.SessionID.String)
+				}
+				sb.WriteString(line + ": " + content + "\n")
+			}
+			if omitted > 0 {
+				sb.WriteString(fmt.Sprintf("\n_（已达 %d 字预算，另有 %d 条未展开；缩小 keywords 或加 category 重查）_\n", recallTotalMaxChars, omitted))
+			}
+			if truncated > 0 {
+				sb.WriteString(fmt.Sprintf("_（%d 条正文已截断至 %d 字）_\n", truncated, memoContentMaxRunes))
 			}
 		}
 
 		return mcp.NewToolResultText(sb.String()), nil
 	}
+}
+
+// shortSession 取会话号前 8 位，够定位且不占预算。
+func shortSession(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
 }

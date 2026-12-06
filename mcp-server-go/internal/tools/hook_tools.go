@@ -12,26 +12,26 @@ import (
 
 // SystemHookArgs 统一 Hook 工具参数
 // 说明：条件必填（取决于 mode）无法在 jsonschema 中表达，需在 handler 中校验。
+// json tag 带 omitempty：否则 jsonschema 反射会把可选参数全部标成 required。
 type SystemHookArgs struct {
 	Mode string `json:"mode" jsonschema:"required,enum=create,enum=list,enum=release,description=操作模式"`
 
 	// create
-	Description    string `json:"description" jsonschema:"description=待办事项描述 (create)"`
-	Priority       string `json:"priority" jsonschema:"default=medium,enum=high,enum=medium,enum=low,description=优先级 (create)"`
-	TaskID         string `json:"task_id" jsonschema:"description=关联的任务 ID (create)"`
-	Tag            string `json:"tag" jsonschema:"description=可选标签 (create)"`
-	ExpiresInHours int    `json:"expires_in_hours" jsonschema:"default=0,description=过期时间(小时), 0表示不过期 (create)"`
+	Description    string `json:"description,omitempty" jsonschema:"description=待办事项描述 (create)"`
+	Priority       string `json:"priority,omitempty" jsonschema:"default=medium,enum=high,enum=medium,enum=low,description=优先级 (create)"`
+	Tag            string `json:"tag,omitempty" jsonschema:"description=可选标签 (create)"`
+	ExpiresInHours int    `json:"expires_in_hours,omitempty" jsonschema:"default=0,description=过期时间(小时), 0表示不过期 (create)"`
 
 	// list
-	Status string `json:"status" jsonschema:"default=open,enum=open,enum=closed,description=状态筛选 (list)"`
+	Status string `json:"status,omitempty" jsonschema:"default=open,enum=open,enum=closed,description=状态筛选 (list)"`
 
 	// release
-	HookID        string `json:"hook_id" jsonschema:"description=Hook 编号 (release), 例如 #001"`
-	ResultSummary string `json:"result_summary" jsonschema:"description=完成总结 (release)"`
+	HookID        string `json:"hook_id,omitempty" jsonschema:"description=Hook 编号 (release), 例如 #001"`
+	ResultSummary string `json:"result_summary,omitempty" jsonschema:"description=完成总结 (release)"`
 }
 
-// RegisterTaskTools 注册任务管理工具
-func RegisterTaskTools(s *server.MCPServer, sm *SessionManager) {
+// RegisterHookTools 注册钩子工具 (system_hook)
+func RegisterHookTools(s *server.MCPServer, sm *SessionManager) {
 	// Hook (统一工具)
 	s.AddTool(mcp.NewTool("system_hook",
 		mcp.WithDescription(`system_hook - 系统钩子 (挂起/列表/释放)
@@ -48,7 +48,6 @@ func RegisterTaskTools(s *server.MCPServer, sm *SessionManager) {
   create 模式参数：
     - description (必填)
     - priority (默认: medium) high/medium/low
-    - task_id (可选)
     - tag (可选)
     - expires_in_hours (默认: 0)
 
@@ -91,14 +90,15 @@ func wrapSystemHook(sm *SessionManager) server.ToolHandlerFunc {
 				args.Priority = "medium"
 			}
 
-			id, err := sm.Memory.CreateHook(ctx, args.Description, args.Priority, args.Tag, args.TaskID, args.ExpiresInHours)
+			id, err := sm.Memory.CreateHook(ctx, args.Description, args.Priority, args.Tag, args.ExpiresInHours)
 			if err != nil {
 				return mcp.NewToolResultError(fmt.Sprintf("创建 Hook 失败: %v", err)), nil
 			}
 
+			// 回显目标库：绑定错项目时一次调用即可暴露（写库工具统一底线）。
 			return mcp.NewToolResultText(fmt.Sprintf(
-				"📌 Hook 已创建 (ID: %s)\n\n**描述**: %s\n**优先级**: %s\n\n> 使用 `system_hook(mode=\"release\", hook_id=\"%s\")` 释放此 Hook。",
-				id, args.Description, args.Priority, id,
+				"📌 Hook 已创建 (ID: %s)\n\n**描述**: %s\n**优先级**: %s\n\n目标库: %s\n\n> 使用 `system_hook(mode=\"release\", hook_id=\"%s\")` 释放此 Hook。",
+				id, args.Description, args.Priority, sm.Memory.DBPath(), id,
 			)), nil
 
 		case "list":
@@ -125,15 +125,11 @@ func wrapSystemHook(sm *SessionManager) server.ToolHandlerFunc {
 						expiration = fmt.Sprintf(" (Exp: %s)", h.ExpiresAt.Time.Format("01-02 15:04"))
 					}
 				}
-				taskDraft := ""
-				if h.RelatedTaskID != "" {
-					taskDraft = fmt.Sprintf(" [Task: %s]", h.RelatedTaskID)
-				}
 				displayID := h.Summary
 				if displayID == "" {
 					displayID = h.HookID
 				}
-				sb.WriteString(fmt.Sprintf("- **%s** (ID: %s) [%s]%s %s%s\n", displayID, h.HookID, h.Priority, taskDraft, h.Description, expiration))
+				sb.WriteString(fmt.Sprintf("- **%s** (ID: %s) [%s] %s%s\n", displayID, h.HookID, h.Priority, h.Description, expiration))
 			}
 
 			return mcp.NewToolResultText(sb.String()), nil

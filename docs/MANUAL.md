@@ -90,7 +90,7 @@ MPM 的工具不是给 AI 做 IDE 的事——补全、跳转、重命名，AI �
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | `project_root` | string | 否 | 项目根目录绝对路径，留空自动探测 |
-| `force_full_index` | boolean | 否 | 强制全量索引，默认 false |
+| `force_full_index` | boolean | 否 | 全量重建索引：重新解析全部文件并重连所有调用边，索引损坏时使用。默认 false，按文件变化增量更新 |
 | `skip_rules` | boolean | 否 | 跳过 AGENTS.md 协议注入。LLM 调用前自查上下文：系统提示词已含 MPM 协议（如用户级 AGENTS.md）时传 true，避免双重注入，默认 false |
 
 **完整行为**：
@@ -99,19 +99,24 @@ MPM 的工具不是给 AI 做 IDE 的事——补全、跳转、重命名，AI �
 2. **旧版迁移**：检测到 `.mcp-data` 目录时自动迁移到 `.mpm-data`（rename 或 copy+fallback），迁移后留 `MIGRATED.txt`
 3. **技术栈检测**：递归扫描文件扩展名（最大深度 8 层），检测 Python / Frontend / Go / Rust / C++ / Java 六种技术栈，集成 `.gitignore` 解析忽略目录
 4. **创建数据目录**：`.mpm-data/`（SQLite 数据库 + 索引文件）
-5. **初始化记忆层**：`mcp_memory.db`（Memo / Task / Hook）；经验事实存项目根 `known-facts.md`
-6. **后台启动 AST 索引**：两阶段策略（全量优先 → 白名单降级），异步执行不阻塞
-7. **启动文件监控**：2000ms debounce，变更标记 stale，工具调用时触发增量索引
+5. **初始化记忆层**：`mcp_memory.db`（Memo / Hook）；经验事实存项目根 `known-facts.md`
+6. **后台启动 AST 索引**：两阶段策略（全量优先 → 白名单降级），异步执行不阻塞；返回时如实说明索引尚未就绪
+7. **启动文件监控**：2000ms debounce，变更标记 stale，工具调用时触发增量索引；重复初始化时先停掉旧项目的监听
 8. **注入项目协议**：将 MPM 协议以 marker 区段注入项目根 `AGENTS.md` 顶部（幂等替换，区段外内容不动），客户端自动加载
 
-**项目根探测**（留空时自动执行，4 级策略）：
+**索引类工具的入口守卫**（code_search / project_map / flow_trace / code_impact 共用）：项目未绑定、索引库缺失、后台构建未完成或上次构建失败时，工具直接拦截并提示调用 `initialize_project`，不在工具内部静默重建索引。索引库被删后同样是拦截，显式初始化后才恢复。
 
-| 优先级 | 策略 |
-|--------|------|
-| 1 | 向上搜索 `.mpm-data/project_config.json` 锚点 |
-| 2 | 有界 BFS 向下搜索（深度 ≤ 3，最多 200 目录） |
-| 3 | 环境变量 `MPM_PROJECT_ROOT`、`WORKSPACE_FOLDER` 等 |
-| 4 | CWD 兜底 + 项目标记文件检查 |
+**项目根定位**（三层信任链，启动期与留空时自动执行）：
+
+| 层 | 信号 | 语义 | 行为 |
+|----|------|------|------|
+| 1 | `MPM_PROJECT_ROOT` env（唯一显式通道） | 当下声明 | 路径非法/不存在→拒绝绑定并报错，不 crash |
+| 2 | CWD 向上搜 `.mpm-data/project_config.json` 锚点 | 历史声明的恢复（initialize_project 的确认） | 校验锚点 root 与所在目录一致（clone 携带/移动过的锚点视为无效），失败降级第 3 层并记日志 |
+| 3 | CWD + VCS 标识（`.git/.svn/.hg`） | 无声明时的约定兜底 | 拦住无版本控制的客户端目录；monorepo 子包启动经第 2 层恢复到根 |
+
+- 绑定三要素（来源/根/库路径）打进启动日志；memo、system_hook 写库响应回显目标库——绑定错根一次调用即暴露。
+- 各客户端：ZCode / Claude Code / Codex 用 cwd 即根零配置；客户端工作目录非项目根时（如桌面 agent profile 目录）请配 `MPM_PROJECT_ROOT` 或先 `initialize_project` 显式绑定；mcpb 安装时填 `MPM_PROJECT_ROOT` 字段。
+- MCP roots：暂不接入。触发条件=出现「客户端 cwd≠根且声明 rootsCapability」的实证时，roots/list 作为 env 之下第二信号接入。
 
 ---
 
@@ -185,7 +190,7 @@ AST 级符号定位。知道名字找不到位置时用这个。
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | `query` | string | 是 | 符号名（不是自然语言） |
-| `scope` | string | 否 | 限定目录（相对路径） |
+| `scope` | string | 否 | 结果过滤：只返回该目录内的结果（项目内相对路径，可精确到文件），留空 = 整个项目。按路径段边界匹配 |
 | `search_type` | string | 否 | `any` / `function` / `class`，默认 any。`class` 同时匹配 struct/interface/typedef/namespace |
 
 **搜索策略——5 层降级 + ripgrep 深度上下文反查**：
@@ -232,7 +237,7 @@ Ripgrep 文本搜索 + GetSymbolAtLine 反查
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | `symbol_name` | string | 是 | 函数名、类名或文件路径，系统自动识别。支持：`handleRequest`、`internal/tools/a.go`、`internal/tools/a.go:handleRequest` |
-| `scope` | string | 否 | 限定目录（相对路径） |
+| `scope` | string | 否 | 结果过滤：只返回该目录内的结果（项目内相对路径，可精确到文件），留空 = 整个项目。按路径段边界匹配 |
 | `direction` | string | 否 | `backward` / `forward` / `both`，默认 both |
 | `mode` | string | 否 | `brief` / `standard` / `deep`，默认 brief |
 | `max_nodes` | int | 否 | 最大节点数，默认 40，上限 120 |
@@ -358,12 +363,12 @@ memo(items=[{
 
 项目经验事实的唯一真相源：项目根 `known-facts.md`，markdown 表格四列（状态/类型/内容/scope），进 git、人可读、外部脚本可维护。
 
-设计原则：**零自动演化**——状态（active/candidate/rejected）只由人工、脚本或 gate-fail 提示三条路径翻转；写入下一轮即生效（工具每次直读文件，无缓存无索引）。
+设计原则：**零自动演化**——状态（active/candidate/rejected）只由人工、脚本翻转；编辑后下一轮即生效（工具每次直读文件，无缓存无索引）。
 
 | 环 | 机制 |
 |------|------|
 | 读取 | `system_recall` 带关键词时自动命中 fact 表：active 过滤 + 类型优先（铁律/避坑先于 success_pattern）+ 命中加权排序 + 每条一行截断 + 尾部附文件路径（需要细节时自行 Read）；空关键词不碰 fact |
-| 写入① | `memo` 可选字段 `fact_observations`：落库后 append candidate 行 |
+| 写入 | 仅人工编辑/外部脚本。曾有的 `memo` 可选字段 `fact_observations` 自动 append candidate 已下架：candidate 无审阅出口，只进不出（实测数百行积压且零召回） |
 | 治理 | active > 20 时 recall 返回警告行；去重/压缩/翻状态交给 git code review 与脚本 |
 
 `known_facts` 策略引擎（before/after_action 四模式 + 置信度演化 + fact_events 审计）已移除：实测三个月零调用，演化产物无消费出口，自报 reward 闭环不可信。
@@ -444,9 +449,9 @@ flow_trace(symbol_name="internal/service/user.go")   → 文件模式，自动�
 system_recall(keywords="ble reconnect crash")
   → 命中 fact 表 + 历史 memo（写入下一轮即生效，无需重启）
 
-// 任务完成 / gate 失败后：沉淀可复用经验
-memo(items=[{...}],
-  fact_observations=["在XX条件下应该YY"])   // 可选，append candidate 到 known-facts.md
+// 沉淀可复用经验：随 memo 入库（category="避坑"），recall 可检索；
+// 高信噪比铁律再人工写入 known-facts.md 的 active 行
+memo(items=[{category:"避坑", ...}])
 ```
 
 ### 3.6 被阻塞

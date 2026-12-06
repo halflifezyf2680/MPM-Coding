@@ -2,7 +2,6 @@ package tools
 
 import (
 	"fmt"
-	"mcp-server-go/internal/services"
 	"path"
 	"path/filepath"
 	"strings"
@@ -37,16 +36,4 @@ func normalizeProjectRelativePath(projectRoot, raw, fieldName string) (string, e
 	}
 
 	return cleaned, nil
-}
-
-func warmIndexForPath(ai interface {
-	IndexScope(string, string) (*services.IndexResult, error)
-	EnsureFreshIndex(string) (*services.IndexResult, error)
-}, projectRoot, scope string) error {
-	if strings.TrimSpace(scope) != "" {
-		_, err := ai.IndexScope(projectRoot, scope)
-		return err
-	}
-	_, err := ai.EnsureFreshIndex(projectRoot)
-	return err
 }

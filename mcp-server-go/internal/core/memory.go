@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -39,48 +38,9 @@ func NewMemoryLayer(projectRoot string) (*MemoryLayer, error) {
 	return ml, nil
 }
 
-// ========== Task Management ==========
-
-// CreateTask 创建任务记录
-func (m *MemoryLayer) CreateTask(ctx context.Context, task Task) error {
-	query := `INSERT INTO tasks (
-		task_id, description, task_type, parent_task_id,
-		understanding, execution_plan, status, meta_data
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-
-	_, err := m.dbManager.Exec(query,
-		task.TaskID,
-		task.Description,
-		task.TaskType,
-		task.ParentTaskID,
-		task.Understanding,
-		task.ExecutionPlan,
-		task.Status,
-		task.MetaData,
-	)
-	return err
-}
-
-// GetTask 获取任务详情
-func (m *MemoryLayer) GetTask(ctx context.Context, taskID string) (*Task, error) {
-	row := m.dbManager.QueryRow(`
-		SELECT 
-			task_id, description, task_type, parent_task_id, 
-			understanding, execution_plan, status, meta_data, 
-			created_at, updated_at, completed_at, summary, 
-			pitfalls, current_focus 
-		FROM tasks WHERE task_id = ?`, taskID)
-	var t Task
-	err := row.Scan(
-		&t.TaskID, &t.Description, &t.TaskType, &t.ParentTaskID,
-		&t.Understanding, &t.ExecutionPlan, &t.Status, &t.MetaData,
-		&t.CreatedAt, &t.UpdatedAt, &t.CompletedAt, &t.Summary,
-		&t.Pitfalls, &t.CurrentFocus,
-	)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	return &t, err
+// DBPath 返回底层库文件路径（供工具响应回显目标库）。
+func (m *MemoryLayer) DBPath() string {
+	return m.dbManager.DBPath()
 }
 
 // ========== Memo Management ==========
@@ -298,6 +258,13 @@ func (m *MemoryLayer) AddMemos(ctx context.Context, items []Memo) ([]int64, erro
 		go m.appendMemoArchive(archives)
 	}
 
+	// 写后主动 checkpoint（TRUNCATE）：主库 mtime 与数据同步并回收 wal 文件，
+	// 避免"数据藏在 WAL 里、按主库 mtime 排查必然漏"的观测陷阱。
+	// 单连接（MaxOpenConns=1）无并发 reader，TRUNCATE 不会阻塞。失败不影响写入结果。
+	if _, err := m.dbManager.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		fmt.Fprintf(os.Stderr, "[Memory][WARN] wal_checkpoint: %v\n", err)
+	}
+
 	return ids, nil
 }
 
@@ -305,48 +272,57 @@ func (m *MemoryLayer) AddMemos(ctx context.Context, items []Memo) ([]int64, erro
 func (m *MemoryLayer) SearchMemos(ctx context.Context, keywords string, category string, limit int) ([]Memo, error) {
 	query := "SELECT id, category, entity, act, path, content, session_id, timestamp FROM memos WHERE 1=1"
 	var args []interface{}
-	words := recallKeywords(keywords)
+	words := recallKeywords(keywords) // 评分基准：原 token
+	terms := expandRecallTerms(words) // SQL 候选：原 token + 中文 bigram
 
 	if category != "" {
 		query += " AND category = ?"
 		args = append(args, category)
 	}
 
-	if len(words) > 0 {
-		// 宽进严出：支持空格和逗号拆分关键词，实现逻辑或(OR)匹配
+	if len(terms) > 0 {
+		// 宽进严出：支持空格和逗号拆分关键词，逻辑或(OR)匹配。
+		// path 必须参与过滤：编码场景最自然的查询就是"这个文件/符号之前怎么定的"。
 		var orConditions []string
-		for _, word := range words {
-			orConditions = append(orConditions, "(content LIKE ? OR entity LIKE ? OR act LIKE ?)")
-			pattern := "%" + word + "%"
-			args = append(args, pattern, pattern, pattern)
+		for _, term := range terms {
+			orConditions = append(orConditions, "(content LIKE ? OR entity LIKE ? OR act LIKE ? OR path LIKE ?)")
+			pattern := "%" + term + "%"
+			args = append(args, pattern, pattern, pattern, pattern)
 		}
 		query += " AND (" + strings.Join(orConditions, " OR ") + ")"
 	}
 
-	query += " ORDER BY timestamp DESC LIMIT ?"
+	// 候选排序不能只按时间：中文 bigram 展开后候选变宽，按时间截断会把老但精确的记录挤出窗口。
 	if limit <= 0 {
-		limit = 20
+		limit = 8
 	}
-	sqlLimit := limit
-	if len(words) > 1 {
-		sqlLimit = limit * 4
-		if sqlLimit < 20 {
-			sqlLimit = 20
+	// 先用 SQL 侧命中权重（entity/path 3 > act 2 > content 1）排一次，再进内存精排。
+	sqlLimit := limit * 20
+	if sqlLimit < 120 {
+		sqlLimit = 120
+	}
+	if sqlLimit > 2000 {
+		sqlLimit = 2000
+	}
+	if len(terms) > 0 {
+		var orderParts []string
+		var orderArgs []interface{}
+		for _, term := range terms {
+			pattern := "%" + term + "%"
+			orderParts = append(orderParts, "(CASE WHEN entity LIKE ? THEN 3 ELSE 0 END + CASE WHEN path LIKE ? THEN 3 ELSE 0 END + CASE WHEN act LIKE ? THEN 2 ELSE 0 END + CASE WHEN content LIKE ? THEN 1 ELSE 0 END)")
+			orderArgs = append(orderArgs, pattern, pattern, pattern, pattern)
 		}
-		if sqlLimit > 100 {
-			sqlLimit = 100
-		}
+		query += " ORDER BY (" + strings.Join(orderParts, " + ") + ") DESC, timestamp DESC LIMIT ?"
+		args = append(args, orderArgs...)
+	} else {
+		query += " ORDER BY timestamp DESC LIMIT ?"
 	}
 	args = append(args, sqlLimit)
 
-	// DEBUG: Log the final query and args
-	debugPath := filepath.Join(m.projectRoot, DataDirName, "recall_debug.log")
-	debugMsg := fmt.Sprintf("Query: %s\nArgs: %v\n", query, args)
-	_ = os.WriteFile(debugPath, []byte(debugMsg), 0644)
-
+	start := time.Now()
 	rows, err := m.dbManager.Query(query, args...)
 	if err != nil {
-		_ = os.WriteFile(debugPath, []byte(fmt.Sprintf("%sERR: %v\n", debugMsg, err)), 0644)
+		m.appendRecallDebug(keywords, terms, nil, 0, time.Since(start), err)
 		return nil, err
 	}
 	defer rows.Close()
@@ -362,7 +338,10 @@ func (m *MemoryLayer) SearchMemos(ctx context.Context, keywords string, category
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("遍历搜索结果失败: %w", err)
 	}
-	return rankAndPruneMemos(memos, words, limit), nil
+	results := rankAndPruneMemos(memos, words, limit)
+	// 追加式召回日志：覆盖写等于没有日志，无法做命中率回归。
+	m.appendRecallDebug(keywords, terms, results, len(memos), time.Since(start), nil)
+	return results, nil
 }
 
 type scoredMemo struct {
@@ -413,13 +392,13 @@ func rankAndPruneMemos(memos []Memo, words []string, limit int) []Memo {
 		return nil
 	}
 
-	minScore := math.Max(2.0, bestScore*0.45)
-	sort.SliceStable(scored, func(i, j int) bool {
-		if scored[i].score == scored[j].score {
-			return scored[i].memo.Timestamp.After(scored[j].memo.Timestamp)
-		}
-		return scored[i].score > scored[j].score
-	})
+	// 阈值只做相对剪枝：多关键词保留 best×0.35 以上；
+	// 单关键词不做绝对下限——旧实现 max(2.0, …) 会丢弃只命中正文/路径（最高 1.5 分）的记录。
+	minScore := 0.0
+	if len(words) > 1 {
+		minScore = bestScore * 0.35
+	}
+	sort.SliceStable(scored, func(i, j int) bool { return scored[i].score > scored[j].score })
 
 	var out []Memo
 	for _, item := range scored {
@@ -440,21 +419,36 @@ func scoreMemoRecall(memo Memo, words []string) float64 {
 	path := strings.ToLower(memo.Path)
 	content := strings.ToLower(memo.Content)
 
+	// path 与 entity 同权：编码场景里"按文件/符号查"是最强信号。
+	fields := []struct {
+		text   string
+		weight float64
+	}{
+		{entity, 2.0},
+		{act, 1.5},
+		{path, 2.0},
+		{content, 1.0},
+	}
+
 	matches := 0
 	score := 0.0
 	for _, word := range words {
 		wordScore := 0.0
-		if strings.Contains(entity, word) {
-			wordScore += 2.0
+		exact := false
+		for _, f := range fields {
+			if strings.Contains(f.text, word) {
+				wordScore += f.weight
+				exact = true
+			}
 		}
-		if strings.Contains(act, word) {
-			wordScore += 1.5
-		}
-		if strings.Contains(path, word) {
-			wordScore += 1.0
-		}
-		if strings.Contains(content, word) {
-			wordScore += 1.0
+		// 中文长词的精确子串未命中时，按 bigram 覆盖率给部分分（≥50% 起算），
+		// 否则 bigram 只放开了候选、排序阶段仍会被原 token 匹配不到而丢弃。
+		if !exact && hasCJK(word) {
+			for _, f := range fields {
+				if cov := bigramCoverage(f.text, word); cov > 0 {
+					wordScore += f.weight * 0.7 * cov
+				}
+			}
 		}
 		if wordScore > 0 {
 			matches++
@@ -468,6 +462,114 @@ func scoreMemoRecall(memo Memo, words []string) float64 {
 	score += float64(matches-1) * 1.25
 	score *= 0.5 + coverage
 	return score
+}
+
+// isCJKRune 判断是否 CJK 统一表意文字（含扩展 A 与兼容区）。
+func isCJKRune(r rune) bool {
+	return (r >= 0x4E00 && r <= 0x9FFF) || (r >= 0x3400 && r <= 0x4DBF) || (r >= 0xF900 && r <= 0xFAFF)
+}
+
+// hasCJK 判断字符串是否含 CJK 字符。
+func hasCJK(s string) bool {
+	for _, r := range s {
+		if isCJKRune(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// cjkBigrams 为一个中文词生成相邻双字片段（只取两字都是 CJK 的片段；<4 字不拆）。
+func cjkBigrams(word string) []string {
+	runes := []rune(word)
+	if len(runes) < 4 {
+		return nil
+	}
+	out := make([]string, 0, len(runes)-1)
+	for i := 0; i+1 < len(runes); i++ {
+		if isCJKRune(runes[i]) && isCJKRune(runes[i+1]) {
+			out = append(out, string(runes[i:i+2]))
+		}
+	}
+	return out
+}
+
+// expandRecallTerms 生成 SQL 候选词：英文/短词原样保留，≥4 字中文词拆成 bigram。
+// bigram 只用于放宽候选，排序仍按原 token（见 scoreMemoRecall 的部分分分支）。
+func expandRecallTerms(words []string) []string {
+	seen := make(map[string]bool, len(words)*2)
+	out := make([]string, 0, len(words)*2)
+	add := func(t string) {
+		if t == "" || seen[t] {
+			return
+		}
+		seen[t] = true
+		out = append(out, t)
+	}
+	for _, w := range words {
+		bgs := cjkBigrams(w)
+		if len(bgs) == 0 {
+			add(w)
+			continue
+		}
+		for _, bg := range bgs {
+			add(bg)
+		}
+	}
+	return out
+}
+
+// bigramCoverage 计算 token 的 bigram 在 haystack 中的覆盖率（0~1）。
+func bigramCoverage(haystack, token string) float64 {
+	bgs := cjkBigrams(token)
+	if len(bgs) == 0 {
+		return 0
+	}
+	hit := 0
+	for _, bg := range bgs {
+		if strings.Contains(haystack, bg) {
+			hit++
+		}
+	}
+	return float64(hit) / float64(len(bgs))
+}
+
+// recallDebugMaxBytes 限制召回日志体积，超过则清空重记（防长期滞涨）。
+const recallDebugMaxBytes = 2 << 20
+
+// appendRecallDebug 追加一条 JSON 行：查询词、实际检索项、候选数、返回 id、耗时。
+// 覆盖写等于没有日志；追加式才能算"某类查询的命中率是否退化"。
+func (m *MemoryLayer) appendRecallDebug(keywords string, terms []string, results []Memo, candidates int, elapsed time.Duration, err error) {
+	logPath := filepath.Join(m.projectRoot, DataDirName, "recall_debug.log")
+	if st, statErr := os.Stat(logPath); statErr == nil && st.Size() > recallDebugMaxBytes {
+		_ = os.Truncate(logPath, 0)
+	}
+	ids := make([]int64, 0, len(results))
+	for _, r := range results {
+		ids = append(ids, r.ID)
+	}
+	entry := map[string]interface{}{
+		"time":       time.Now().Format(time.RFC3339),
+		"keywords":   keywords,
+		"terms":      terms,
+		"candidates": candidates,
+		"returned":   len(results),
+		"ids":        ids,
+		"elapsed_ms": elapsed.Milliseconds(),
+	}
+	if err != nil {
+		entry["error"] = err.Error()
+	}
+	line, jsonErr := json.Marshal(entry)
+	if jsonErr != nil {
+		return
+	}
+	f, openErr := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if openErr != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(append(line, '\n'))
 }
 
 // SyncDevLog 同步更新 dev-log.md
@@ -617,94 +719,6 @@ func (m *MemoryLayer) QueryMemos(ctx context.Context, keywords, category string,
 	return results, nil
 }
 
-// QueryTasks 检索任务
-func (m *MemoryLayer) QueryTasks(ctx context.Context, keywords string, limit int) ([]Task, error) {
-	query := `
-		SELECT 
-			task_id, description, task_type, parent_task_id, 
-			understanding, execution_plan, status, meta_data, 
-			created_at, updated_at, completed_at, summary, 
-			pitfalls, current_focus 
-		FROM tasks WHERE 1=1`
-	var params []interface{}
-
-	if keywords != "" {
-		words := strings.Fields(strings.ReplaceAll(keywords, ",", " "))
-		if len(words) > 0 {
-			var subConditions []string
-			for _, w := range words {
-				subConditions = append(subConditions, "(description LIKE ? OR summary LIKE ?)")
-				pattern := "%" + w + "%"
-				params = append(params, pattern, pattern)
-			}
-			query += " AND (" + strings.Join(subConditions, " OR ") + ")"
-		}
-	}
-
-	query += " ORDER BY updated_at DESC LIMIT ?"
-	params = append(params, limit)
-
-	rows, err := m.dbManager.Query(query, params...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var results []Task
-	for rows.Next() {
-		var t Task
-		err := rows.Scan(
-			&t.TaskID, &t.Description, &t.TaskType, &t.ParentTaskID,
-			&t.Understanding, &t.ExecutionPlan, &t.Status, &t.MetaData,
-			&t.CreatedAt, &t.UpdatedAt, &t.CompletedAt, &t.Summary,
-			&t.Pitfalls, &t.CurrentFocus,
-		)
-		if err != nil {
-			continue
-		}
-		results = append(results, t)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("遍历 task 结果失败: %w", err)
-	}
-	return results, nil
-}
-
-// GetRecentTasks 获取近期任务
-func (m *MemoryLayer) GetRecentTasks(ctx context.Context, limit int) ([]Task, error) {
-	query := `
-		SELECT 
-			task_id, description, task_type, parent_task_id, 
-			understanding, execution_plan, status, meta_data, 
-			created_at, updated_at, completed_at, summary, 
-			pitfalls, current_focus 
-		FROM tasks ORDER BY updated_at DESC LIMIT ?`
-	rows, err := m.dbManager.Query(query, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var results []Task
-	for rows.Next() {
-		var t Task
-		err := rows.Scan(
-			&t.TaskID, &t.Description, &t.TaskType, &t.ParentTaskID,
-			&t.Understanding, &t.ExecutionPlan, &t.Status, &t.MetaData,
-			&t.CreatedAt, &t.UpdatedAt, &t.CompletedAt, &t.Summary,
-			&t.Pitfalls, &t.CurrentFocus,
-		)
-		if err != nil {
-			continue
-		}
-		results = append(results, t)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("遍历 recent tasks 结果失败: %w", err)
-	}
-	return results, nil
-}
-
 // SaveState 保存系统状态
 func (m *MemoryLayer) SaveState(ctx context.Context, key, value, category string) error {
 	query := `INSERT INTO system_state (key, value, category, updated_at) 
@@ -730,21 +744,19 @@ func (m *MemoryLayer) GetState(ctx context.Context, key string) (string, error) 
 // ========== Hook Management ==========
 
 // Hook 待办钩子
-// Hook 待办钩子
 type Hook struct {
-	HookID        string // mapped to hook_id
-	Description   string
-	Priority      string
-	Tag           string
-	Status        string
-	RelatedTaskID string // mapped to related_task_id
-	ExpiresAt     sql.NullTime
-	CreatedAt     time.Time
-	Summary       string
+	HookID      string // mapped to hook_id
+	Description string
+	Priority    string
+	Tag         string
+	Status      string
+	ExpiresAt   sql.NullTime
+	CreatedAt   time.Time
+	Summary     string
 }
 
 // CreateHook 创建待办钩子
-func (m *MemoryLayer) CreateHook(ctx context.Context, description, priority, tag, taskID string, expiresHours int) (string, error) {
+func (m *MemoryLayer) CreateHook(ctx context.Context, description, priority, tag string, expiresHours int) (string, error) {
 	// 生成 Hook ID (hook_hex5)
 	// 使用纳秒的低 20 位生成 5 位 16 进制字符串 (约 100 万空间，足以区分)
 	nano := time.Now().UnixNano()
@@ -759,15 +771,15 @@ func (m *MemoryLayer) CreateHook(ctx context.Context, description, priority, tag
 
 	query := `INSERT INTO pending_hooks (
 		hook_id, description, priority, tag, status, 
-		related_task_id, expires_at, summary
-	) VALUES (?, ?, ?, ?, 'open', ?, ?, ?)`
+		expires_at, summary
+	) VALUES (?, ?, ?, ?, 'open', ?, ?)`
 
 	// summary 显示为 #后缀
 	summary := fmt.Sprintf("#%s", suffix)
 
 	_, err := m.dbManager.Exec(
 		query,
-		hookID, description, priority, tag, taskID, expiresAt, summary,
+		hookID, description, priority, tag, expiresAt, summary,
 	)
 	if err != nil {
 		return "", err
@@ -780,7 +792,7 @@ func (m *MemoryLayer) ListHooks(ctx context.Context, status string) ([]Hook, err
 	query := `
 		SELECT 
 			hook_id, description, priority, tag, status, 
-			created_at, related_task_id, expires_at, summary 
+			created_at, expires_at, summary 
 		FROM pending_hooks 
 		WHERE status = ? 
 		ORDER BY created_at DESC`
@@ -794,15 +806,13 @@ func (m *MemoryLayer) ListHooks(ctx context.Context, status string) ([]Hook, err
 	var hooks []Hook
 	for rows.Next() {
 		var h Hook
-		var relatedTaskID sql.NullString
 		var summary sql.NullString
 		if err := rows.Scan(
 			&h.HookID, &h.Description, &h.Priority, &h.Tag, &h.Status,
-			&h.CreatedAt, &relatedTaskID, &h.ExpiresAt, &summary,
+			&h.CreatedAt, &h.ExpiresAt, &summary,
 		); err != nil {
 			continue
 		}
-		h.RelatedTaskID = relatedTaskID.String
 		h.Summary = summary.String
 		hooks = append(hooks, h)
 	}
